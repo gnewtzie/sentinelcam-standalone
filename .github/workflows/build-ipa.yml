@@ -47,14 +47,20 @@ jobs:
 
       - name: Package IPA
         run: |
-          APP=$(find build/Build/Products -maxdepth 3 -type d -name '*.app' | head -n 1)
-          echo "Found app bundle: $APP"
-          test -n "$APP"
+          # The plain-CLI xcodebuild of a Playgrounds app package links the
+          # arm64 executable but does NOT run the GUI-only .app wrapper phase,
+          # so we assemble the bundle ourselves (deterministic, and it lets us
+          # ship the exact Info.plist the Local-Network/ATS experiment needs).
+          BIN=build/Build/Products/Release-iphoneos/SentinelCam
+          test -f "$BIN" || { echo "executable not found at $BIN"; ls -R build/Build/Products; exit 1; }
           rm -rf Payload SentinelCam.ipa
-          mkdir Payload
-          cp -R "$APP" Payload/
+          mkdir -p Payload/SentinelCam.app
+          cp "$BIN" Payload/SentinelCam.app/SentinelCam
+          cp Standalone-Info.plist Payload/SentinelCam.app/Info.plist
+          printf 'APPL????' > Payload/SentinelCam.app/PkgInfo
+          plutil -lint Payload/SentinelCam.app/Info.plist
           zip -qry SentinelCam.ipa Payload
-          unzip -l SentinelCam.ipa | head -n 20
+          unzip -l SentinelCam.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4

@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Standalone-build Info.plist. Used by the CI workflow to wrap the xcodebuild
+  product executable into a proper .app bundle (the plain xcodebuild CLI run
+  of a Playgrounds app package emits the linked executable but NOT the bundle;
+  the GUI-only "wrap app" phase is skipped).
+
+  Keys mirror what Playgrounds would generate from Package.swift's
+  .iOSApplication manifest + the AppInfo.plist merge:
+    - bundle id / version / families / orientations  <- Package.swift
+    - NSLocalNetworkUsageDescription                 <- manifest capabilities
+    - NSAppTransportSecurity (NSAllowsArbitraryLoads + NSAllowsLocalNetworking)
+                                                     <- AppInfo.plist
+  The manifest's purpose string wins over AppInfo.plist's (Playgrounds merges
+  the manifest capability last).
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>SentinelCam</string>
+    <key>CFBundleExecutable</key>
+    <string>SentinelCam</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.sentinelcam.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>SentinelCam</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSRequiresIPhoneOS</key>
+    <true/>
+    <key>MinimumOSVersion</key>
+    <string>17.0</string>
+    <key>UILaunchScreen</key>
+    <dict/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SentinelCam connects to your SentinelCam server on the local network to stream live camera views.</string>
+    <key>UISupportedDeviceFamilies</key>
+    <array>
+        <integer>1</integer>
+        <integer>2</integer>
+    </array>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+</dict>
+</plist>
