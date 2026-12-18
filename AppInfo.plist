@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged into the generated Info.plist via the manifest's
+  additionalInfoPlistContentFilePath. These are the keys Swift Playgrounds'
+  App Settings sheet cannot express (no ATS surface there), and the app
+  needs BOTH to talk to the LAN server:
+
+  - NSAllowsArbitraryLoads: cleartext http/ws to a user-typed RFC1918 host.
+    NSAllowsLocalNetworking alone misses typed IP literals, and exception
+    domains can't be enumerated (the server address changes).
+  - NSLocalNetworkUsageDescription: mandatory local-network gate since
+    iOS 14 — without it the first LAN request is dropped with no prompt.
+
+  (HostApp/Info.plist carries the same keys for the Xcode host path.)
+-->
+<plist version="1.0">
+<dict>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SentinelCam connects to your SentinelCam server on the local network to show live camera feeds.</string>
+</dict>
+</plist>

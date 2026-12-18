@@ -1,0 +1,72 @@
+name: Build SentinelCam IPA (unsigned, device)
+
+# Builds the Swift Playgrounds app package (.swiftpm sources committed at the
+# repo root: Package.swift + AppInfo.plist + Sources/) with full Xcode on a
+# macOS runner, and uploads an UNSIGNED device-arch IPA.
+#
+# Why unsigned: AltStore / SideStore / Sideloadly re-sign the IPA with the
+# user's own Apple ID at install time, so no signing secrets are needed in CI.
+# That also mints a brand-new, STABLE code-signing identity for the app —
+# which is exactly what the current experiment needs (the Playgrounds dev-run
+# wedge lives in the LOCALSPKEY...swift-playgrounds-dev-run identity).
+#
+# Trigger: manual (workflow_dispatch) — push trigger left off so builds only
+# happen on purpose.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+          xcodebuild -showsdks | grep -i iphoneos
+
+      - name: List schemes (sanity check)
+        run: xcodebuild -list
+
+      - name: Build (generic iOS device, Release, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -scheme SentinelCam \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee xcodebuild.log
+
+      - name: Package IPA
+        run: |
+          APP=$(find build/Build/Products -maxdepth 3 -type d -name '*.app' | head -n 1)
+          echo "Found app bundle: $APP"
+          test -n "$APP"
+          rm -rf Payload SentinelCam.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry SentinelCam.ipa Payload
+          unzip -l SentinelCam.ipa | head -n 20
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SentinelCam-ipa
+          path: SentinelCam.ipa
+          if-no-files-found: error
+
+      - name: Upload build log (always, for diagnosis)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
