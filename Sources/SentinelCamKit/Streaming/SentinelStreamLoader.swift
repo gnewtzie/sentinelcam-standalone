@@ -136,17 +136,28 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     // MARK: Loader-queue internals
 
     private func handle(_ loadingRequest: AVAssetResourceLoadingRequest) {
+        // v25 (2026-12-19): fill contentInformationRequest on EVERY request
+        // that carries one — the sniff request has BOTH a dataRequest
+        // (off=0 len=2) AND a contentInformationRequest (Apple forums
+        // 129155: "first request asking for ContentInfo and range 0-1"),
+        // and the old `guard let dataRequest` branch skipped the fill for
+        // exactly that request. Result: no content info → CoreMedia cannot
+        // classify the content → assetProperty_FormatReader fails with
+        // -12847 (FileNotRecognized) 4 ms after the sniff → no further
+        // requests, ever. SO 24746453 confirms: contentType must be a UTI
+        // (AVFileType.mp4.rawValue = "public.mpeg-4"), not a MIME string.
+        if let info = loadingRequest.contentInformationRequest {
+            info.contentType = AVFileType.mp4.rawValue
+            // Live stream — length unknown; claim a large one so nothing
+            // derives a bogus duration, and keep byte-range access ON.
+            info.contentLength = Int64(Int32.max)
+            info.isByteRangeAccessSupported = true
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=Int32.max, range=YES)")
+        }
+
         guard let dataRequest = loadingRequest.dataRequest else {
-            // Content-information probe: no bytes to serve, so nothing to
-            // hold pending. Live length is unknown — claim a large one so
-            // nothing derives a bogus duration from it, keep byte-range
-            // access ON (the player re-requests at new offsets forever),
-            // and finish.
-            if let info = loadingRequest.contentInformationRequest {
-                info.contentType = AVFileType.mp4.rawValue
-                info.contentLength = Int64(Int32.max)
-                info.isByteRangeAccessSupported = true
-            }
+            // Pure content-information probe (no bytes to serve): nothing
+            // to hold pending — finish.
             SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info req (finished)")
             loadingRequest.finishLoading()
             return
