@@ -257,14 +257,14 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         let slice = self.buffer.readData(n)
         self.servedBytes += slice.count
         dataRequest.respond(with: slice)
-        var p = p
-        p.delivered += slice.count
-        self.pending = p
-        if p.delivered >= p.length {
+        var slot = p
+        slot.delivered += slice.count
+        self.pending = slot
+        if slot.delivered >= slot.length {
             // Full requested length served: complete the request. The
             // player issues the next one at the new offset.
             self.pending = nil
-            p.request.finishLoading()
+            slot.request.finishLoading()
         }
     }
 
