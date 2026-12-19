@@ -81,8 +81,12 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
 
     private struct PendingRequest {
         let request: AVAssetResourceLoadingRequest
+        /// Full length the player asked for (dataRequest.requestedLength).
         let length: Int
         let gen: Int
+        /// Bytes already respond(with:)-ed for THIS request. A request is
+        /// only finished once delivered == length (v22 fix).
+        var delivered = 0
     }
 
     init(buffer: FragmentBuffer, cameraId: String, queue: DispatchQueue) {
@@ -153,33 +157,42 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             SCLog.live.info("\(self.cameraId, privacy: .public) loader re-read @\(offset) (cursor \(self.servedBytes, privacy: .public))")
             return
         }
-        if offset > servedBytes {
-            // Gap ahead of the cursor (should not happen on a sequential
-            // live asset): held as pending until the buffer reaches it.
-            // Answering from the buffer head here would deliver bytes at
-            // the WRONG offset — rule 2's failure mode, reachable now
-            // only through this branch, which is exactly why it waits.
-            SCLog.live.info("\(self.cameraId, privacy: .public) loader gap @\(offset) (cursor \(self.servedBytes, privacy: .public))")
-            pending = PendingRequest(request: loadingRequest, length: wanted, gen: generation)
-            return
+        // One slot max: a second request while one is held finishes the old
+        // one (the player re-asks at the new offset anyway) and takes the
+        // slot (v22: finishLoading, not silent replacement — an abandoned
+        // open request is a loader that never answers again).
+        if let old = pending, old.request !== loadingRequest {
+            old.request.finishLoading()
         }
-        let n = Swift.min(wanted, buffer.available())
-        if n > 0 {
-            let slice = buffer.readData(n)
-            servedBytes += slice.count
-            dataRequest.respond(with: slice)
-        } else {
-            // Rule 3: pending, not EOF. One slot max — a second request
-            // while one is held replaces it (the loader re-asks anyway;
-            // the newest offset is what the player wants).
-            pending = PendingRequest(request: loadingRequest, length: wanted, gen: generation)
-        }
+        pending = PendingRequest(request: loadingRequest, length: wanted, gen: generation)
+        pump()
     }
 
     /// Called by the ENGINE after every `buffer.write` (WS queue): hop to
-    /// the loader queue and, if a request is pending and the buffer now
-    /// holds bytes for it, answer it (rules 3 + 5). A short answer is
-    /// legal — AVPlayer re-requests the remainder at the new offset.
+    /// the loader queue and push whatever the buffer now holds into the
+    /// held request (rules 3 + 5).
+    ///
+    /// v22 fix (2026-12-19 iPad, syslog: "starvation re-prepare (backlog
+    /// 14025KB)" every 3 min, loadedTimeRanges forever empty): the old
+    /// code responded with ONE short slice and dropped the slot. AVPlayer
+    /// asks for large chunks (hundreds of KB) while the live wire delivers
+    /// a few KB per frame, so the first respond was ALWAYS short — and the
+    /// half-answered request was left open forever with pending == nil, so
+    /// no feed() could ever reach it. The player never buffered a byte,
+    /// the wire kept filling the buffer (14 MB), and the starvation
+    /// watchdog re-prepared every 3 min into the same dead state. Media3's
+    /// read() contract returns short counts natively, so Android never
+    /// exposed this — it is a bug in the blocking resource-loader
+    /// translation, first reachable on v21 (the first build where frames
+    /// actually flowed).
+    ///
+    /// The correct progressive-loading shape: hold the request OPEN, keep
+    /// the slot across responses, respond on every feed() with whatever
+    /// the buffer holds (up to the remaining requested length), and
+    /// finishLoading() only when the full requested length has been
+    /// delivered — AVPlayer then issues the next request at the new
+    /// offset (the "re-requests at new offsets forever" loop the content-
+    /// information branch above enables).
     ///
     /// Every member access below is `self.`-qualified on purpose: the
     /// closure carries an explicit [weak self] capture list, so implicit
@@ -187,48 +200,71 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     func feed() {
         loaderQueue.async { [weak self] in
             guard let self else { return }
-            guard let p = self.pending else { return }
-            guard p.gen == self.generation else {
-                // Retired by reset(): drop the racing answer.
-                self.pending = nil
-                return
-            }
-            guard let dataRequest = p.request.dataRequest else {
-                // The request finished underneath us (cancelled, or the
-                // player moved on). Retire the slot.
-                self.pending = nil
-                return
-            }
-            let offset = Int(dataRequest.currentOffset)
-            if offset < self.servedBytes {
-                // The cursor advanced past a held request (defensive —
-                // sequential delivery makes this unreachable). Retire it
-                // and let the player re-ask; a zero-length respond(with:)
-                // would only re-request the same offset in a loop, since
-                // the blocking form has no "ended" flag to send.
-                SCLog.live.info("\(self.cameraId, privacy: .public) loader pending expired @\(offset) (cursor \(self.servedBytes, privacy: .public))")
-                self.pending = nil
-                return
-            }
-            if offset > self.servedBytes {
-                // Gap case: the buffer head sits at servedBytes, so only
-                // bytes from (offset - servedBytes) onward can answer
-                // this request. Wait until the wire delivers past the
-                // gap, then skip it (the skipped tail is never
-                // re-requested; if the player wedges on it the starvation
-                // watchdog re-prepares — same guarantee class as Media3's
-                // read-once consumption).
-                let skip = offset - self.servedBytes
-                guard self.buffer.available() > skip else { return }
-                _ = self.buffer.readData(skip)
-                self.servedBytes = offset
-            }
-            let n = Swift.min(p.length, self.buffer.available())
-            guard n > 0 else { return }
-            let slice = self.buffer.readData(n)
-            self.servedBytes += slice.count
+            self.pump()
+        }
+    }
+
+    /// Loader-queue core: push buffered bytes into the held request.
+    /// Stays open on short data (rule 3: pending, not EOF); finishes only
+    /// on full delivery, retirement (reset), or peer cancel (didCancel).
+    private func pump() {
+        guard let p = self.pending else { return }
+        guard p.gen == self.generation else {
+            // Retired by reset(): drop the stale slot.
             self.pending = nil
-            dataRequest.respond(with: slice)
+            return
+        }
+        guard let dataRequest = p.request.dataRequest else {
+            // The request finished underneath us (cancelled, or the
+            // player moved on). Retire the slot.
+            self.pending = nil
+            return
+        }
+        let offset = Int(dataRequest.currentOffset)
+        if offset < self.servedBytes {
+            // The cursor advanced past a held request (defensive —
+            // sequential delivery makes this unreachable). Retire it
+            // and let the player re-ask; a zero-length respond(with:)
+            // would only re-request the same offset in a loop, since
+            // the blocking form has no "ended" flag to send.
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader pending expired @\(offset) (cursor \(self.servedBytes, privacy: .public))")
+            self.pending = nil
+            return
+        }
+        if offset > self.servedBytes {
+            // Gap ahead of the cursor: the buffer head sits at
+            // servedBytes, so only bytes from (offset - servedBytes)
+            // onward can answer this request. Wait until the wire
+            // delivers past the gap, then skip it (the skipped tail is
+            // never re-requested; if the player wedges on it the
+            // starvation watchdog re-prepares — same guarantee class as
+            // Media3's read-once consumption).
+            let skip = offset - self.servedBytes
+            guard self.buffer.available() > skip else { return }
+            _ = self.buffer.readData(skip)
+            self.servedBytes = offset
+        }
+        let room = p.length - p.delivered
+        guard room > 0 else {
+            // Fully delivered but not yet finished (race with the
+            // finish below): finish now.
+            self.pending = nil
+            p.request.finishLoading()
+            return
+        }
+        let n = Swift.min(room, self.buffer.available())
+        guard n > 0 else { return }   // nothing new: stay open, keep the slot
+        let slice = self.buffer.readData(n)
+        self.servedBytes += slice.count
+        dataRequest.respond(with: slice)
+        var p = p
+        p.delivered += slice.count
+        self.pending = p
+        if p.delivered >= p.length {
+            // Full requested length served: complete the request. The
+            // player issues the next one at the new offset.
+            self.pending = nil
+            p.request.finishLoading()
         }
     }
 
