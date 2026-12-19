@@ -140,9 +140,16 @@ final class LiveStreamImpl: LiveStreamEngine {
         self.loader = SentinelStreamLoader(buffer: buffer, cameraId: cameraId, queue: loaderQueue)
         // Per-engine private addressing scheme — never touches ATS, same
         // role as Media3's "ws://live" placeholder URI (boundary §2.4).
+        // v24 (2026-12-19): path MUST end in ".mp4" — AVAsset selects the
+        // MP4 FormatReader partly by URL extension; a bare `/driveway`
+        // path left the probe with no reader candidate and the extractor
+        // bailed after the 2-byte sniff with -12847
+        // (kFigFormatReaderError_FileNotRecognized → item "Cannot Open").
+        // The loader keys streams by its cameraId init argument, never by
+        // parsing this URL, so the extra path segment is inert.
         let enc = cameraId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cameraId
-        self.streamURL = URL(string: "sentinelcam-live://stream/\(enc)")
-            ?? URL(string: "sentinelcam-live://stream/unknown")!
+        self.streamURL = URL(string: "sentinelcam-live://stream/\(enc)/live.mp4")
+            ?? URL(string: "sentinelcam-live://stream/unknown/live.mp4")!
 
         // Resume policy (D7): background sessions do not support WebSocket
         // tasks, so the socket dies on suspend. On resume-to-active, if
