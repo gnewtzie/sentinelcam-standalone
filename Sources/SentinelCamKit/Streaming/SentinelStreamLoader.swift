@@ -81,6 +81,11 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// Monotonic count of respond() calls — only used to throttle
     /// diagnostic logging (first 30, then every 200th).
     private var serveCount = 0
+    /// v25: requests at or below this size are treated as probe reads
+    /// (the observed format sniff is len=2) and served WITHOUT
+    /// consuming the buffer cursor (peek), so the follow-up
+    /// full-range read at offset 0 still matches the cursor.
+    private static let sniffMaxBytes = 64
 
     private struct PendingRequest {
         let request: AVAssetResourceLoadingRequest
@@ -166,6 +171,25 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         let offset = Int(dataRequest.currentOffset)
         let wanted = dataRequest.requestedLength
         SCLog.live.info("\(self.cameraId, privacy: .public) loader data req off=\(offset) len=\(wanted) toEnd=\(dataRequest.requestsAllDataToEndOfResource, privacy: .public) servedCursor=\(self.servedBytes, privacy: .public)")
+        // v25: probe read (the on-device sniff is off=0 len=2 toEnd=false,
+        // followed 4 ms later by the real read off=0 len=2147483647
+        // toEnd=true). Serve it from the buffer WITHOUT consuming, so the
+        // follow-up full-range read still starts exactly at the cursor.
+        // v25's first attempt consumed the 2 sniff bytes instead; the
+        // full-range request then hit the re-read rule at offset 0 with
+        // cursor=2 and the player starved forever.
+        if wanted <= Self.sniffMaxBytes && offset == servedBytes {
+            let slice = buffer.peekData(wanted)
+            if slice.count == wanted {
+                dataRequest.respond(with: slice)
+                SCLog.live.info("\(self.cameraId, privacy: .public) loader sniff served +\(slice.count)B (peek, cursor held at \(self.servedBytes, privacy: .public))")
+                loadingRequest.finishLoading()
+                return
+            }
+            // Not enough buffered yet: fall through and hold the request
+            // pending — peek consumed nothing, so pump() will fill it
+            // from the cursor and finish it at delivered == wanted.
+        }
         if offset < servedBytes {
             // Re-read (rule 4): FragmentBuffer retains nothing behind its
             // cursor, so retention does not allow it. With the blocking

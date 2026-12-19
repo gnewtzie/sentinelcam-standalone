@@ -137,6 +137,23 @@ public final class FragmentBuffer {
         }
     }
 
+    /// v25 (2026-12-19): NON-consuming read for the loader's sniff
+    /// requests. The player probes the first bytes (off=0 len=2) and then
+    /// re-requests the SAME range as part of the full-stream read
+    /// (observed on-device: sniff, then 4 ms later off=0
+    /// len=2147483647 toEnd=true) — so the probe must not advance the
+    /// read cursor, or the follow-up read hits the re-read rule and the
+    /// player starves.
+    public func peekData(_ length: Int) -> Data {
+        lock.lock()
+        let n = Swift.min(length, writePos - readPos)
+        defer { lock.unlock() }
+        guard n > 0 else { return Data() }
+        return data.withUnsafeBufferPointer { src in
+            Data(bytes: src.baseAddress!.advanced(by: readPos), count: n)
+        }
+    }
+
     /// Unread bytes still sitting in the buffer (telemetry `backlogKB`).
     public func available() -> Int {
         lock.lock()
