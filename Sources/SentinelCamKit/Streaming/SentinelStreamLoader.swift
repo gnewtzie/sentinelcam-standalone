@@ -146,7 +146,6 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
                 info.contentType = AVFileType.mp4.rawValue
                 info.contentLength = Int64(Int32.max)
                 info.isByteRangeAccessSupported = true
-                info.isEntireLengthKnown = false
             }
             SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info req (finished)")
             loadingRequest.finishLoading()
