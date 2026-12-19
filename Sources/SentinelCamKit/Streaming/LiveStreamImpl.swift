@@ -111,6 +111,8 @@ final class LiveStreamImpl: LiveStreamEngine {
     /// Set on the first connect() (main thread) — screens never prepare.
     private var hasPrepared = false
     private var resumeObserver: NSObjectProtocol?
+    /// Diagnostic KVO on the current AVPlayerItem's status (main thread).
+    private var statusObserver: NSKeyValueObservation?
 
     // MARK: Contract surface
 
@@ -323,6 +325,16 @@ final class LiveStreamImpl: LiveStreamEngine {
         // engine replaces currentItem on every re-prepare, so the tuning
         // has to travel with the item or it would be lost each time.
         item.preferredForwardBufferDuration = 1.0   // ≈ one fragment
+        // Diagnostic: a failed item is otherwise invisible (black tile,
+        // no SCLive line). Log status + error; observer is tied to the
+        // item and invalidated when it is replaced/deallocated.
+        statusObserver?.invalidate()
+        statusObserver = item.observe(\.status, options: [.new]) { [weak self] it, _ in
+            let raw = it.status.rawValue
+            if raw != 0 {
+                SCLog.live.info("\(self?.cameraId ?? "?", privacy: .public) item status=\(raw) err=\((it.error?.localizedDescription ?? "nil"), privacy: .public)")
+            }
+        }
         player.replaceCurrentItem(with: item)    // RE-PREPARE vs fresh init
         player.play()
     }

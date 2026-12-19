@@ -78,6 +78,9 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// slot that is never retained is a request that can be freed while
     /// the wire is still filling it.
     private var pending: PendingRequest?
+    /// Monotonic count of respond() calls — only used to throttle
+    /// diagnostic logging (first 30, then every 200th).
+    private var serveCount = 0
 
     private struct PendingRequest {
         let request: AVAssetResourceLoadingRequest
@@ -122,7 +125,9 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {
         loaderQueue.async { [weak self] in
-            guard let self, let p = self.pending,
+            guard let self else { return }
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader cancel (had slot: \(self.pending != nil, privacy: .public))")
+            guard let p = self.pending,
                   p.request === loadingRequest else { return }
             self.pending = nil
         }
@@ -138,16 +143,19 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             // access ON (the player re-requests at new offsets forever),
             // and finish.
             if let info = loadingRequest.contentInformationRequest {
-                info.contentType = "application/mp4"
+                info.contentType = AVFileType.mp4.rawValue
                 info.contentLength = Int64(Int32.max)
                 info.isByteRangeAccessSupported = true
+                info.isEntireLengthKnown = false
             }
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info req (finished)")
             loadingRequest.finishLoading()
             return
         }
 
         let offset = Int(dataRequest.currentOffset)
         let wanted = dataRequest.requestedLength
+        SCLog.live.info("\(self.cameraId, privacy: .public) loader data req off=\(offset) len=\(wanted) toEnd=\(dataRequest.requestsAllDataToEndOfResource, privacy: .public) servedCursor=\(self.servedBytes, privacy: .public)")
         if offset < servedBytes {
             // Re-read (rule 4): FragmentBuffer retains nothing behind its
             // cursor, so retention does not allow it. With the blocking
@@ -260,10 +268,15 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         var slot = p
         slot.delivered += slice.count
         self.pending = slot
+        self.serveCount += 1
+        if self.serveCount <= 30 || self.serveCount % 200 == 0 {
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader serve +\(slice.count, privacy: .public)B delivered=\(slot.delivered)/\(slot.length) cursor=\(self.servedBytes)")
+        }
         if slot.delivered >= slot.length {
             // Full requested length served: complete the request. The
             // player issues the next one at the new offset.
             self.pending = nil
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader finish req delivered=\(slot.delivered) cursor=\(self.servedBytes)")
             slot.request.finishLoading()
         }
     }
