@@ -225,10 +225,29 @@ final class LiveStreamImpl: LiveStreamEngine {
         // Same scheme ensure + trailing-slash strip as connect() in
         // LiveStream.kt (shared with ApiClient.normalizeUrl).
         let base = ApiClient.normalizeUrl(serverUrl)
+        // v21 (2026-12-19 iPad crash SentinelCam-2026-12-19-103707.ips):
+        // URLSessionWebSocketTask REQUIRES a ws:// or wss:// scheme and
+        // THROWS an NSException (funnel selector
+        // -[__NSURLSessionLocal _AVAssetDownloadTaskForURL:...]) on
+        // http:// — SIGABRT the instant a camera tile's engine connects.
+        // OkHttp never exposed this: Request.Builder().url(http...) +
+        // WebSocket upgrade auto-derives ws from http, so the Kotlin
+        // client could pass a plain http base. normalizeUrl's doc comment
+        // even says "build the ws:// URL from an http/https base" — but
+        // the conversion was never written. Latent since the first port;
+        // unreachable until v20's persistent link made login succeed.
+        let wsBase: String
+        if base.hasPrefix("https://") {
+            wsBase = "wss://" + base.dropFirst("https://".count)
+        } else if base.hasPrefix("http://") {
+            wsBase = "ws://" + base.dropFirst("http://".count)
+        } else {
+            wsBase = base   // already ws/wss or a bare host (never minted upstream)
+        }
         let encId = cameraId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cameraId
         let encToken = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        guard let url = URL(string: base + "/api/v1/cameras/" + encId + "/live/ws?token=" + encToken + "&res=" + res) else {
-            SCLog.live.error("\(self.cameraId, privacy: .public) bad ws url (base=\(base, privacy: .public))")
+        guard let url = URL(string: wsBase + "/api/v1/cameras/" + encId + "/live/ws?token=" + encToken + "&res=" + res) else {
+            SCLog.live.error("\(self.cameraId, privacy: .public) bad ws url (base=\(wsBase, privacy: .public))")
             return
         }
         intentionalClose = false
