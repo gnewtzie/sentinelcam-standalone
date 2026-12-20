@@ -86,6 +86,19 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// consuming the buffer cursor (peek), so the follow-up
     /// full-range read at offset 0 still matches the cursor.
     private static let sniffMaxBytes = 64
+    /// v28 backstop: a data request THIS far ahead of the read cursor is
+    /// not a sequential read — it is AVFoundation's epoch-media-time →
+    /// byte-offset seek degenerating to the identity map (observed
+    /// 2026-12-19 16:07:46, backdoor: `off=382795776 len=1764687871
+    /// toEnd=true`, i.e. 24921.6 s × 15360 ticks asked for as BYTES; see
+    /// LiveStreamImpl.normalizeTfdt for the full story and the primary
+    /// fix, which normalizes the timeline so the seek never happens).
+    /// The live buffer can never fill a gap this size; holding the
+    /// request just burns it down to the CoreMedia "request timed out"
+    /// failure. Instead: jump the cursor to the requested offset and
+    /// serve the live head — fragments are self-describing boxes, so the
+    /// bytes are valid at any claimed offset.
+    private static let maxSkipGapBytes = 16 * 1024 * 1024
 
     private struct PendingRequest {
         let request: AVAssetResourceLoadingRequest
@@ -274,17 +287,27 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             return
         }
         if offset > self.servedBytes {
-            // Gap ahead of the cursor: the buffer head sits at
-            // servedBytes, so only bytes from (offset - servedBytes)
-            // onward can answer this request. Wait until the wire
-            // delivers past the gap, then skip it (the skipped tail is
-            // never re-requested; if the player wedges on it the
-            // starvation watchdog re-prepares — same guarantee class as
-            // Media3's read-once consumption).
-            let skip = offset - self.servedBytes
-            guard self.buffer.available() > skip else { return }
-            _ = self.buffer.readData(skip)
-            self.servedBytes = offset
+            // Gap ahead of the cursor. Sequential live delivery makes a
+            // small gap unreachable-but-harmless: wait until the wire
+            // delivers past it, then skip (the skipped tail is never
+            // re-requested; if the player wedges on it the starvation
+            // watchdog re-prepares — same guarantee class as Media3's
+            // read-once consumption).
+            let gap = offset - self.servedBytes
+            if gap > Self.maxSkipGapBytes {
+                // v28 backstop: an ABSURD gap — AVFoundation's epoch
+                // media-time → byte-offset seek (see the maxSkipGapBytes
+                // note and LiveStreamImpl.normalizeTfdt). The live buffer
+                // can never fill hundreds of MB; jump the cursor to the
+                // requested offset and serve the live head instead of
+                // burning the request down to the CoreMedia timeout.
+                SCLog.live.info("\(self.cameraId, privacy: .public) loader absurd seek off=\(offset) (cursor \(self.servedBytes), gap \(gap)B) — serving live head")
+                self.servedBytes = offset
+            } else {
+                guard self.buffer.available() > gap else { return }
+                _ = self.buffer.readData(gap)
+                self.servedBytes = offset
+            }
         }
         let room = p.length - p.delivered
         guard room > 0 else {

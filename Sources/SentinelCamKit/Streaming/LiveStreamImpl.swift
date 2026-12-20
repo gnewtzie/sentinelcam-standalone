@@ -99,6 +99,23 @@ final class LiveStreamImpl: LiveStreamEngine {
     /// connection (and every 30th after), so a stalled tile can be told
     /// apart from a corrupt stream without a host-side packet capture.
     private var frameCount = 0
+    /// v27: whether THIS connection's init segment (ftyp+moov) has arrived.
+    /// Frames before it are the hub's writer/init race (moof+mdat, mfra) and
+    /// are dropped — browser parity (live.html drops until a SourceBuffer
+    /// exists). Reset per connection in connectLocked.
+    private var sawInit = false
+    /// v28: per-track tfdt base captured at this connection's first moof.
+    /// Sample times ride ABSOLUTE EPOCHS (backdoor's transcoder uptime,
+    /// range's camera RTP clock — hours in video-timescale ticks), and
+    /// AVFoundation's fragmented-MP4 reader maps a media-time seek to a
+    /// byte offset ~1:1 for an un-indexed progressive source, so the
+    /// epoch head lands as an absurd multi-GB byte request (see
+    /// normalizeTfdt). Subtracting the per-connection, per-track base
+    /// makes the timeline 0-based so the player starts at the first
+    /// sample and never seeks. Keyed by track id (from tfhd). Reset per
+    /// connection in connectLocked (a new connection's init segment
+    /// re-bases the timeline — same contract as the mid-stream restart).
+    private var tfdtBases: [UInt32: UInt64] = [:]
     private var lastRestartMs = 0
     private var watchdogTimer: DispatchSourceTimer?
     private var pingTimer: DispatchSourceTimer?
@@ -265,6 +282,8 @@ final class LiveStreamImpl: LiveStreamEngine {
         // onOpen (frameCount = 0, buffer.reset()) happens here, before the
         // task starts — same effect, one code path, no first-frame race.
         frameCount = 0
+        sawInit = false
+        tfdtBases = [:]
         buffer.reset()
         loader.reset()
         setState(.connecting)
@@ -443,15 +462,185 @@ final class LiveStreamImpl: LiveStreamEngine {
         // item opens against bare fragments. A new socket makes the server
         // re-subscribe (init replay) and the reset wipes any in-flight
         // tail before the fresh stream starts (D10).
+        //
+        // v27: the gate is sawInit, NOT frameCount > 1. The hub's init
+        // replay races its own fragment writer, so a fresh connection's
+        // init lands at frame #3+ (after pre-init garbage) — with the old
+        // gate the FIRST connection's init was misread as a mid-stream
+        // restart and every connection reconnect-looped into the same
+        // garbage head.
         let now = Self.nowMs()
-        if frameCount > 1 && box == "ftyp" && now - lastRestartMs > Self.restartCooldownMs {
+        if box == "ftyp" && sawInit && now - lastRestartMs > Self.restartCooldownMs {
             lastRestartMs = now
             SCLog.live.info("\(self.cameraId, privacy: .public) mid-stream init: stream restart (#\(self.frameCount))")
             self.reconnectLocked(reason: "mid-stream init segment")
             return  // the fresh connection re-delivers the init
         }
-        buffer.write(data)
+        // v27 (2026-12-17, black tile + -16156 after ~80 s): drop frames
+        // until the first init segment — browser parity (live.html drops
+        // until a SourceBuffer exists). The wire provably starts
+        // [moof+mdat][mfra][ftyp+moov]... on every fresh connection
+        // (ws-live-probe captures v26/v27, backdoor): written to byte zero
+        // they put a moof with no moov — and an mfra, the file-END marker —
+        // at the head of the loader's byte stream, the MOV reader opens on
+        // garbage, never finds a track, and the item dies with
+        // kFigFormatReaderError -16156 once the reader gives up. Skipping
+        // whole frames is lossless for the byte stream: every WS frame
+        // carries whole top-level boxes, so the box sequence the reader
+        // walks simply starts at ftyp.
+        if !sawInit {
+            guard box == "ftyp" else {
+                SCLog.live.info("\(self.cameraId, privacy: .public) dropped pre-init frame#\(self.frameCount) \(data.count)B box=\(box, privacy: .public)")
+                return
+            }
+            sawInit = true
+        } else if box == "mfra" {
+            // mfra is the MOVIE-END random-access index; mid-stream it would
+            // truncate the reader's view of everything after it.
+            SCLog.live.info("\(self.cameraId, privacy: .public) dropped mid-stream mfra (#\(self.frameCount))")
+            return
+        }
+        // v28: rewrite the frame's tfdt timestamps onto a 0-based,
+        // per-track timeline BEFORE the buffer (see normalizeTfdt for why
+        // the epoch timeline kills the item on iOS).
+        var payload = data
+        if box == "moof" {
+            payload = normalizeTfdt(data)
+        }
+        buffer.write(payload)
         loader.feed()
+    }
+
+    // MARK: Timeline normalization (wsQueue)
+
+    /// ISO-BMFF type fields as big-endian u32 words ("moof" etc.).
+    private static let moofType = Self.fourCC("moof")
+    private static let trafType = Self.fourCC("traf")
+    private static let tfhdType = Self.fourCC("tfhd")
+    private static let tfdtType = Self.fourCC("tfdt")
+
+    private static func fourCC(_ s: String) -> UInt32 {
+        var v: UInt32 = 0
+        for b in s.utf8.prefix(4) { v = (v << 8) | UInt32(b) }
+        return v
+    }
+
+    // Byte-wise big-endian accessors/stores: box fields are not guaranteed
+    // 4-aligned, and UnsafeRawPointer.load would trap on misalignment.
+    private static func beU32(_ b: UnsafeMutablePointer<UInt8>, _ off: Int) -> UInt32 {
+        (UInt32(b[off]) << 24) | (UInt32(b[off + 1]) << 16)
+            | (UInt32(b[off + 2]) << 8) | UInt32(b[off + 3])
+    }
+    private static func beU64(_ b: UnsafeMutablePointer<UInt8>, _ off: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<8 { v = (v << 8) | UInt64(b[off + i]) }
+        return v
+    }
+    private static func beStore32(_ b: UnsafeMutablePointer<UInt8>, _ off: Int, _ v: UInt32) {
+        for i in 0..<4 { b[off + i] = UInt8(truncatingIfNeeded: v >> (8 * (3 - i))) }
+    }
+    private static func beStore64(_ b: UnsafeMutablePointer<UInt8>, _ off: Int, _ v: UInt64) {
+        for i in 0..<8 { b[off + i] = UInt8(truncatingIfNeeded: v >> (8 * (7 - i))) }
+    }
+
+    /// v28 (2026-12-19, "still blank" with a clean-init wire): rewrite
+    /// every moof's tfdt baseMediaDecodeTime to a 0-based, per-track
+    /// timeline. The wire's sample times ride ABSOLUTE EPOCHS (range's
+    /// camera RTP clock ~25 h, backdoor's transcoder uptime ~7 h, in
+    /// video-timescale ticks). With v27 the reader opens on a clean init
+    /// and parses fragments fine — until AVPlayer, which starts at t=0
+    /// while the asset's first sample sits at t₀ ≈ hours, performs its
+    /// implicit seek to t₀. The fragmented-MP4 reader has no mfra index
+    /// and no duration (mvhd duration=0), so its media-time → byte
+    /// mapping degenerates to the IDENTITY: it cancels the sequential
+    /// read and asks the loader for a byte range AT THE TICK VALUE
+    /// (on-device 2026-12-19 16:07:46, backdoor: serve 2.5 MB → cancel →
+    /// `off=382795776 len=1764687871 toEnd=true`; 382795776 = 24921.6 s
+    /// × 15360 exactly; range the same shape at 1381892096 = 89966.9 s
+    /// × 15360). The buffer can never fill a 383 MB gap, the request
+    /// times out, the item fails → black tile. MSE/ExoPlayer never do
+    /// this byte math (they snap to the first buffered sample), which is
+    /// why only iOS breaks.
+    ///
+    /// Subtracting each track's FIRST tfdt of the connection makes t₀=0:
+    /// the player starts at the first sample, no epoch-scale seek exists,
+    /// and the latency guard / telemetry / loadedTimeRanges all see a
+    /// sane small timeline. Runs on the wsQueue per moof frame, BEFORE
+    /// the buffer, so the loader keeps serving pure bytes; the init
+    /// segment passes through untouched. Every WS frame carries whole
+    /// top-level boxes, so rewriting inside the frame is lossless.
+    /// Defensive: any size/type inconsistency aborts the walk and the
+    /// frame is written through UNCHANGED (worst case = pre-v28).
+    private func normalizeTfdt(_ frame: Data) -> Data {
+        var out = frame
+        out.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            guard let p = raw.baseAddress, raw.count >= 8 else { return }
+            let bytes = p.assumingMemoryBound(to: UInt8.self)
+            let n = raw.count
+            var off = 0
+            while off + 8 <= n {
+                let size = Int(Self.beU32(bytes, off))
+                guard size >= 8, off + size <= n else { return }
+                if Self.beU32(bytes, off + 4) == Self.moofType {
+                    // moof( mfhd, traf( tfhd, tfdt, trun… ) ) — walk every
+                    // traf: multi-track streams (range = H.264+pcmu) carry
+                    // one traf per track, each on its own epoch.
+                    var c = off + 8
+                    let moofEnd = off + size
+                    while c + 8 <= moofEnd {
+                        let cs = Int(Self.beU32(bytes, c))
+                        guard cs >= 8, c + cs <= moofEnd else { return }
+                        if Self.beU32(bytes, c + 4) == Self.trafType {
+                            normalizeTraf(bytes: bytes, at: c + 8, end: c + cs, cameraId: cameraId)
+                        }
+                        c += cs
+                    }
+                }
+                off += size
+            }
+        }
+        return out
+    }
+
+    /// traf( tfhd, tfdt, … ) walker: capture the track's epoch base at the
+    /// connection's first tfdt and rewrite every tfdt to (tfdt − base).
+    private func normalizeTraf(bytes: UnsafeMutablePointer<UInt8>, at start: Int, end: Int, cameraId: String) {
+        var t = start
+        var track: UInt32 = 0
+        while t + 8 <= end {
+            let ts = Int(Self.beU32(bytes, t))
+            guard ts >= 8, t + ts <= end else { return }
+            let tt = Self.beU32(bytes, t + 4)
+            if tt == Self.tfhdType && ts >= 12 {
+                track = Self.beU32(bytes, t + 12)
+            } else if tt == Self.tfdtType && track != 0 {
+                let version = bytes[t + 8]
+                if version == 1 && ts >= 20 {
+                    let rawT = Self.beU64(bytes, t + 12)
+                    let base: UInt64
+                    if let b = self.tfdtBases[track] {
+                        base = b
+                    } else {
+                        self.tfdtBases[track] = rawT
+                        base = rawT
+                        SCLog.live.info("\(cameraId, privacy: .public) tfdt normalized: track=\(track) epoch base=\(rawT) ticks → 0-based timeline")
+                    }
+                    Self.beStore64(bytes, t + 12, rawT >= base ? rawT - base : 0)
+                } else if version == 0 && ts >= 16 {
+                    let rawT = Self.beU32(bytes, t + 12)
+                    let base: UInt32
+                    if let b = self.tfdtBases[track] {
+                        base = UInt32(truncatingIfNeeded: b)
+                    } else {
+                        self.tfdtBases[track] = UInt64(rawT)
+                        base = rawT
+                        SCLog.live.info("\(cameraId, privacy: .public) tfdt normalized: track=\(track) epoch base=\(rawT) ticks → 0-based timeline")
+                    }
+                    Self.beStore32(bytes, t + 12, rawT >= base ? rawT - base : 0)
+                }
+            }
+            t += ts
+        }
     }
 
     private func handleText(_ text: String) {
