@@ -513,11 +513,13 @@ final class LiveStreamImpl: LiveStreamEngine {
 
     // MARK: Timeline normalization (wsQueue)
 
-    /// ISO-BMFF type fields as big-endian u32 words ("moof" etc.).
-    private static let moofType = Self.fourCC("moof")
-    private static let trafType = Self.fourCC("traf")
-    private static let tfhdType = Self.fourCC("tfhd")
-    private static let tfdtType = Self.fourCC("tfdt")
+    // ISO-BMFF type fields as big-endian u32 words ("moof" etc.).
+    // Referenced via the explicit class name: 'Self' is covariant and
+    // can't appear in a stored-property initializer.
+    private static let moofType = LiveStreamImpl.fourCC("moof")
+    private static let trafType = LiveStreamImpl.fourCC("traf")
+    private static let tfhdType = LiveStreamImpl.fourCC("tfhd")
+    private static let tfdtType = LiveStreamImpl.fourCC("tfdt")
 
     private static func fourCC(_ s: String) -> UInt32 {
         var v: UInt32 = 0
