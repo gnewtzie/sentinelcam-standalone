@@ -53,6 +53,9 @@ public final class LiveScreenViewController: UIViewController {
     private var hasLoaded = false
     private var errorText: String?
     private var refreshTask: Task<Void, Never>?
+    /// One-shot guard: the first engine to observe the 401 handshake bounces
+    /// to Connect; the rest (one per tile) must not stack duplicate swaps.
+    private var didAuthBounce = false
 
     /// Per-camera UI state — the tile's `remember { mutableStateOf(...) }`
     /// block, hoisted so it survives cell reuse and 60 s reloads.
@@ -212,6 +215,7 @@ public final class LiveScreenViewController: UIViewController {
     /// became the UI.
     private func loadInitial() {
         loading = true
+        didAuthBounce = false
         errorLabel.isHidden = true
         collectionView.isHidden = true
         spinner.startAnimating()
@@ -396,6 +400,16 @@ extension LiveScreenViewController: LiveStreamListener {
         guard let id = cameraID(for: e) else { return }
         statusByCamera[id] = "disconnected"
         updateVisibleCell(for: id)
+    }
+
+    public func engineDidFailAuth(_ e: LiveStreamEngine) {
+        // The engine saw the hub's 401 handshake on the wire: the token is
+        // dead. Bounce NOW — the old policy (wait for the 60 s REST refresh
+        // to notice) left the grid blank on dead tiles for 26 min in the
+        // v28 run 2 because nothing observable owned the bounce.
+        guard !didAuthBounce else { return }
+        didAuthBounce = true
+        onAuthExpired()
     }
 
     public func engineDidRestartStream(_ e: LiveStreamEngine) {

@@ -424,6 +424,17 @@ final class LiveStreamImpl: LiveStreamEngine {
         // via its REST call; the detail screen just shows "disconnected".
         if status == 401 {
             SCLog.live.info("\(self.cameraId, privacy: .public) ws handshake 401: token dead, no reconnect")
+            // Kill the timers: with zero frames ever delivered, the stall
+            // watchdog fired "no binary for ~40000ms" 40 s later and
+            // reconnect()ed straight back into the dead-token handshake,
+            // looping forever (v28 run 2: 401 cycle every ~40 s for 26 min,
+            // the "no reconnect" rule silently defeated). The listener owns
+            // the bounce now — engineDidFailAuth below.
+            stopTimersLocked()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.listener?.engineDidFailAuth(self)
+            }
             return
         }
         if !intentionalClose {

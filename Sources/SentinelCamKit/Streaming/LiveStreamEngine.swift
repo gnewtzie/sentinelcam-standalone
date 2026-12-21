@@ -77,10 +77,22 @@ public protocol LiveStreamListener: AnyObject {
     /// Socket closed/failed with no reconnect scheduled (user teardown or
     /// terminal failure).
     func engineDidDisconnect(_ e: LiveStreamEngine)
+    /// Terminal: the hub rejected the credential (HTTP 401 on the WS
+    /// handshake). The engine stops its watchdog and will NOT reconnect;
+    /// the grid routes to ConnectScreen immediately — it must not wait for
+    /// the 60 s REST refresh to discover the same thing.
+    func engineDidFailAuth(_ e: LiveStreamEngine)
     /// The stall watchdog reconnected and a FRESH init segment is on its
     /// way: the engine re-prepares internally (addendum 2); screens reset
     /// status text only.
     func engineDidRestartStream(_ e: LiveStreamEngine)
+}
+
+public extension LiveStreamListener {
+    /// Default no-op so screens that don't own the token lifecycle (the
+    /// detail screen's private proxy, tests) can ignore auth death; the
+    /// grid overrides it with the ConnectScreen bounce.
+    func engineDidFailAuth(_ e: LiveStreamEngine) {}
 }
 
 /// One live stream for one camera. The screens' ENTIRE view of the
