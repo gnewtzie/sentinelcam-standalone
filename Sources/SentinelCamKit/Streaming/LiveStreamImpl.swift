@@ -484,8 +484,26 @@ final class LiveStreamImpl: LiveStreamEngine {
         if box == "ftyp" && sawInit && now - lastRestartMs > Self.restartCooldownMs {
             lastRestartMs = now
             SCLog.live.info("\(self.cameraId, privacy: .public) mid-stream init: stream restart (#\(self.frameCount))")
-            self.reconnectLocked(reason: "mid-stream init segment")
-            return  // the fresh connection re-delivers the init
+            // v32 (2026-12-21, v31run.log): restart IN PLACE on the SAME
+            // socket instead of a full WS reconnect. The full reconnect
+            // cancelled the subscription (hub unsubscribe → streaming
+            // flap → tap keepalive churn) and paid a fresh handshake +
+            // init replay on every source drop — the cameras drop RTSP
+            // every ~35 s, so tiles flashed constantly. Here the
+            // triggering init becomes byte 0 of a fresh buffer: reset
+            // buffer/loader/tfdt bases on wsQueue, then STOP the dying
+            // item and re-prepare against THIS init on main. sawInit
+            // stays true — the fall-through below writes this frame.
+            buffer.reset()
+            loader.reset()
+            tfdtBases = [:]
+            starveStaleTicks = 0
+            lastStarvEnd = -1.0
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.performRePrepare()
+                self.listener?.engineDidRestartStream(self)
+            }
         }
         // v27 (2026-12-17, black tile + -16156 after ~80 s): drop frames
         // until the first init segment — browser parity (live.html drops
