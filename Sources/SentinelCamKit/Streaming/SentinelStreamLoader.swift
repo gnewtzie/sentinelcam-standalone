@@ -108,6 +108,9 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         /// Bytes already respond(with:)-ed for THIS request. A request is
         /// only finished once delivered == length (v22 fix).
         var delivered = 0
+        /// v31: probe (sniff) requests must be served NON-consuming,
+        /// even when they had to wait for bytes — see handle()/pump().
+        var probe = false
     }
 
     init(buffer: FragmentBuffer, cameraId: String, queue: DispatchQueue) {
@@ -202,7 +205,18 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         // v25's first attempt consumed the 2 sniff bytes instead; the
         // full-range request then hit the re-read rule at offset 0 with
         // cursor=2 and the player starved forever.
-        if wanted <= Self.sniffMaxBytes && offset == servedBytes {
+        // v31 (2026-12-21, v30run.log, every tile, every cycle): a probe
+        // that arrives BEFORE the WS bytes (the usual case — the player
+        // prepares before the socket connects) falls through to the
+        // pending slot below, and pump() served it CONSUMING, advancing
+        // the cursor to 2. The follow-up full read at off=0 then hit the
+        // re-read rule (cursor 2) and hung unanswered until CoreMedia's
+        // "request timed out" (item status=2) — the blank tile. The
+        // peek shortcut above only helped when bytes were already
+        // buffered. So: mark the pending request as a probe and let
+        // pump() peek it, never consume.
+        let probe = wanted <= Self.sniffMaxBytes && offset == servedBytes
+        if probe {
             let slice = buffer.peekData(wanted)
             if slice.count == wanted {
                 dataRequest.respond(with: slice)
@@ -211,8 +225,8 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
                 return
             }
             // Not enough buffered yet: fall through and hold the request
-            // pending — peek consumed nothing, so pump() will fill it
-            // from the cursor and finish it at delivered == wanted.
+            // pending as a PROBE — pump() peeks it and finishes it
+            // without advancing the cursor.
         }
         if offset < servedBytes {
             // Re-read (rule 4): FragmentBuffer retains nothing behind its
@@ -230,7 +244,7 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         if let old = pending, old.request !== loadingRequest {
             old.request.finishLoading()
         }
-        pending = PendingRequest(request: loadingRequest, length: wanted, gen: generation)
+        pending = PendingRequest(request: loadingRequest, length: wanted, gen: generation, probe: probe)
         pump()
     }
 
@@ -325,6 +339,19 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             // Fully delivered but not yet finished (race with the
             // finish below): finish now.
             self.pending = nil
+            p.request.finishLoading()
+            return
+        }
+        if p.probe {
+            // v31: serve the pending sniff NON-consuming and finish it
+            // — the cursor stays exactly where the follow-up full read
+            // will ask from. Stay pending (peek consumed nothing) until
+            // the whole probe length is buffered.
+            let slice = self.buffer.peekData(room)
+            guard slice.count == room else { return }
+            dataRequest.respond(with: slice)
+            self.pending = nil
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader sniff served +\(slice.count)B (peek pending, cursor held at \(self.servedBytes, privacy: .public))")
             p.request.finishLoading()
             return
         }
