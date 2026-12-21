@@ -166,11 +166,22 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         // (AVFileType.mp4.rawValue = "public.mpeg-4"), not a MIME string.
         if let info = loadingRequest.contentInformationRequest {
             info.contentType = AVFileType.mp4.rawValue
-            // Live stream — length unknown; claim a large one so nothing
-            // derives a bogus duration, and keep byte-range access ON.
-            info.contentLength = Int64(Int32.max)
+            // v30 (2026-12-21, RESEARCH-2026-12-20 rank #2): report the
+            // length of the ACQUIRED portion, not Int32.max. Claiming a
+            // 2 GB asset for a live stream with mvhd duration=0 gave the
+            // FormatReader a bogus window to anchor its media-time→byte
+            // mapping against (the v28 absurd-seek shape survived tfdt
+            // normalization on some runs). The published recipe for
+            // endless progressive assets (SO 45786283): acquired length
+            // + a renewalDate so AVPlayer re-queries content info every
+            // ~4–6 s and picks up the growing frontier. Frontier 0 (WS
+            // not yet connected) falls back to Int32.max so the sniff
+            // never sees an "empty" asset.
+            let frontier = self.servedBytes + buffer.available()
+            info.contentLength = frontier > 0 ? Int64(frontier) : Int64(Int32.max)
+            info.renewalDate = Date().addingTimeInterval(5)
             info.isByteRangeAccessSupported = true
-            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=Int32.max, range=YES)")
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(info.contentLength, privacy: .public) frontier=\(frontier, privacy: .public) renewal=+5s, range=YES)")
         }
 
         guard let dataRequest = loadingRequest.dataRequest else {
