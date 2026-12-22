@@ -1,0 +1,4 @@
+# Build output: one folder per app version, from tools/get_ipa.ps1 —
+#   _dist/v33/SentinelCam.ipa, _dist/v33/BUILD-INFO.txt, _dist/LATEST.txt
+# IPAs are ~250 KB binaries with no review value in git; keep them out.
+_dist/

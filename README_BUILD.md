@@ -31,9 +31,30 @@ sources contain nothing secret.
 GitHub web → your repo → **Actions** tab → "Build SentinelCam IPA (unsigned,
 device)" → **Run workflow** → wait for green.
 
-Download the **SentinelCam-ipa** artifact → unzip → `SentinelCam.ipa`.
+Or from Windows, in one step (recommended — it also files the build where the
+project keeps them):
 
-If it fails, download the **xcodebuild-log** artifact and paste the tail.
+```powershell
+powershell -File D:\CameraSoftware\tools\get_ipa.ps1              # newest green build
+powershell -File D:\CameraSoftware\tools\get_ipa.ps1 -RunId 51168150868
+```
+
+**Builds always land in `ios\_dist\vNN\`, never anywhere else:**
+
+```
+ios\_dist\v33\SentinelCam.ipa     <- the only name the file ever has
+ios\_dist\v33\xcodebuild.log      <- build log artifact
+ios\_dist\v33\BUILD-INFO.txt      <- run URL, commit, runner label, Xcode, sha256
+ios\_dist\LATEST.txt              <- points at the newest fetch
+```
+
+`vNN` comes from the `vNN:` commit-subject convention (a `ci:`-only commit on
+top of `v33:` still files under `v33`; pass `-Version` to override). The folder
+is refused if it already exists unless you pass `-Force`, so a version number
+always identifies exactly one binary — `_dist` is gitignored on purpose.
+
+If it fails, download the **xcodebuild-log** artifact (or read the copy
+`get_ipa.ps1` saved) and paste the tail.
 
 ## 3. Install on the iPad (Windows, no Mac needed)
 
