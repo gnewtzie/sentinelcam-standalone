@@ -85,7 +85,15 @@ public enum LiveTelemetry {
         // guard's catch-up tiers working).
         let status = player.currentItem?.status.rawValue ?? -1
         let rate = player.rate
-        SCLog.live.info("\(tag, privacy: .public) pos=\(String(format: "%.1f", pos))s buffered=\(String(format: "%.1f", buffered))s latency=\(String(format: "%.1f", latency))s backlog=\(backlogKB)KB state=\(status) rate=\(String(format: "%.2f", rate))")
+        // Every interpolated value that is built with String(format:) needs an
+        // explicit `privacy: .public`. os_log marks Swift String
+        // interpolations private by default, so through v33 the device log
+        // read `pos=<private>s buffered=<private>s latency=<private>s
+        // rate=<private>` (verified in tools/ios_evidence/v32run.log) and the
+        // only readable columns were backlog and item status. The run sheet
+        // grades a device build on the latency/rate columns, so they have to
+        // survive capture. Integers (backlogKB, status) are public already.
+        SCLog.live.info("\(tag, privacy: .public) pos=\(String(format: "%.1f", pos), privacy: .public)s buffered=\(String(format: "%.1f", buffered), privacy: .public)s latency=\(String(format: "%.1f", latency), privacy: .public)s backlog=\(backlogKB)KB state=\(status) rate=\(String(format: "%.2f", rate), privacy: .public)")
     }
 }
 

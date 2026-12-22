@@ -51,7 +51,20 @@
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>SentinelCam connects to your SentinelCam server on the local network to stream live camera views.</string>
-    <key>UISupportedDeviceFamilies</key>
+    <!--
+      UIDeviceFamily is the key iOS actually reads. `UISupportedDeviceFamilies`
+      (what shipped through v33) is not an Info.plist key at all — it is the
+      Package.swift/.iOSApplication argument name — so iOS ignored it, fell back
+      to the default family list (iPhone only), and every iPad ran the app in
+      iPhone compatibility mode: phone-sized scene, grey letterbox border, the
+      1x/2x zoom control in the status bar, and iPhone metrics for the whole
+      layout. Confirmed by reading the shipping bundle:
+        python -c "import zipfile,plistlib; z=zipfile.ZipFile(r'ios/_dist/v33/SentinelCam.ipa');
+        d=plistlib.loads(z.read('Payload/SentinelCam.app/Info.plist')); print(d.get('UIDeviceFamily'))"
+        -> None
+      1 = iPhone, 2 = iPad -> universal, rendered at native iPad size.
+    -->
+    <key>UIDeviceFamily</key>
     <array>
         <integer>1</integer>
         <integer>2</integer>

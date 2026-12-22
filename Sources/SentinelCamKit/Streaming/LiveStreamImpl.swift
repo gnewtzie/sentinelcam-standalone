@@ -131,6 +131,16 @@ final class LiveStreamImpl: LiveStreamEngine {
     /// Diagnostic KVO on the current AVPlayerItem's status (main thread).
     private var statusObserver: NSKeyValueObservation?
 
+    /// v34 (2026-12-22): item-failure recovery bookkeeping. `itemFailures`
+    /// counts consecutive AVPlayerItem failures since the last readyToPlay;
+    /// `failureRecoveryScheduled` keeps one recovery in flight per item
+    /// generation. Both are wsQueue-only (the status observer hops there).
+    private var itemFailures = 0
+    private var failureRecoveryScheduled = false
+    /// Consecutive failures that survive re-prepare → the init segment
+    /// itself is the suspect, so escalate to a fresh socket (fresh init).
+    private static let failureReconnectThreshold = 3
+
     // MARK: Contract surface
 
     weak var listener: LiveStreamListener?
@@ -369,12 +379,78 @@ final class LiveStreamImpl: LiveStreamEngine {
         statusObserver?.invalidate()
         statusObserver = item.observe(\.status, options: [.new]) { [weak self] it, _ in
             let raw = it.status.rawValue
+            let err = it.error as NSError?
             if raw != 0 {
-                SCLog.live.info("\(self?.cameraId ?? "?", privacy: .public) item status=\(raw) err=\((it.error?.localizedDescription ?? "nil"), privacy: .public)")
+                // domain + code, not just localizedDescription: through v33
+                // the device log said `status=2 err=Cannot Open` for at least
+                // three different failures (AVFoundationErrorDomain -11800 on
+                // a dead item, MediaToolbox -16156 format-reader, -12847
+                // FileNotRecognized). The domain/code pair is what separates
+                // them.
+                let desc: String = err?.localizedDescription ?? "nil"
+                let dom: String = err?.domain ?? "nil"
+                SCLog.live.info("\(self?.cameraId ?? "?", privacy: .public) item status=\(raw) err=\(desc, privacy: .public) errdom=\(dom, privacy: .public)/\(err?.code ?? 0)")
+            }
+            guard let self else { return }
+            if raw == 1 {
+                // readyToPlay: the failure streak is over.
+                self.wsQueue.async { self.itemFailures = 0 }
+            } else if raw == 2 {
+                self.scheduleFailureRecovery(item)
             }
         }
         player.replaceCurrentItem(with: item)    // RE-PREPARE vs fresh init
         player.play()
+    }
+
+    /// v34 (2026-12-22): a failed AVPlayerItem is TERMINAL — it renders
+    /// nothing, forever, no matter how healthy the wire stays. Until now the
+    /// only thing that could replace it was the starvation watchdog, which
+    /// gates on backlog > 512 KB; a dead reader that keeps draining
+    /// FragmentBuffer holds the backlog near zero, so the tile stayed black
+    /// while WS frames and telemetry kept moving — exactly the "attached,
+    /// frames arriving, no picture" state a device run reports. v32's device
+    /// log (tools/ios_evidence/v32run.log) has 310 `item status` lines,
+    /// including `status=2 err=Cannot Open` and `status=2 err=The operation
+    /// could not be completed`, with no recovery path attached to any of
+    /// them.
+    ///
+    /// Recovery ladder, deliberately bounded so a permanently-bad stream
+    /// cannot storm: re-prepare against the current init with 2/4/8…30 s
+    /// backoff, and after `failureReconnectThreshold` consecutive failures
+    /// escalate to a full reconnect (fresh socket → the hub replays a fresh
+    /// init segment), which is what a bad or mismatched init needs anyway.
+    ///
+    /// Known trade-off, identical to the existing starvation/reconnect paths:
+    /// the re-prepare calls `player.play()`, so a detail screen the user
+    /// paused resumes when its item dies. Pause state is owned by the screens
+    /// (CameraDetailScreen toggles `player.pause()` directly), not the engine.
+    ///
+    /// KVO fires on main; the decision lands on wsQueue where the socket
+    /// state lives, and the delayed re-prepare returns to main.
+    private func scheduleFailureRecovery(_ item: AVPlayerItem) {
+        wsQueue.async { [weak self] in
+            guard let self else { return }
+            guard !self.intentionalClose, self.wsTask != nil,
+                  !self.failureRecoveryScheduled else { return }
+            self.failureRecoveryScheduled = true
+            self.itemFailures += 1
+            let n = self.itemFailures
+            if n >= Self.failureReconnectThreshold {
+                self.itemFailures = 0
+                SCLog.live.info("\(self.cameraId, privacy: .public) item failed \(n)x in a row: reconnect for a fresh init segment")
+                self.reconnectLocked(reason: "item failed \(n)x in a row")
+                return
+            }
+            let delay = min(pow(2.0, Double(n)), 30.0)
+            SCLog.live.info("\(self.cameraId, privacy: .public) item failed: re-prepare in \(String(format: "%.0f", delay), privacy: .public)s (failure #\(n))")
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                guard self.player.currentItem === item else { return }   // already replaced
+                self.wsQueue.async { self.failureRecoveryScheduled = false }
+                self.performRePrepare()
+            }
+        }
     }
 
     // MARK: Receive loop (wsQueue)
