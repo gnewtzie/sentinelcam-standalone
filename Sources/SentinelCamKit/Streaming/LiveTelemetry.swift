@@ -103,8 +103,12 @@ public enum LiveTelemetry {
         // unlogged.
         let item = player.currentItem
         let ps = item?.presentationSize ?? .zero
-        let empty = item?.playbackBufferEmpty ?? false
-        let keepup = item?.playbackLikelyToKeepUp ?? false
+        // Swift renames the AVFoundation BOOL getters to `is…`: writing
+        // `item.playbackBufferEmpty` is a CI compile error
+        // ("'playbackBufferEmpty' has been renamed to
+        // 'isPlaybackBufferEmpty'", run 51177832045), not a warning.
+        let empty = item?.isPlaybackBufferEmpty ?? false
+        let keepup = item?.isPlaybackLikelyToKeepUp ?? false
         // Every interpolated value that is built with String(format:) needs an
         // explicit `privacy: .public`. os_log marks Swift String
         // interpolations private by default, so through v33 the device log

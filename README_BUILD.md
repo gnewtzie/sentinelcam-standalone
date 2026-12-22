@@ -93,3 +93,44 @@ Scoring:
 
 Report the tap time and what the diag panel shows — PC-side capture and the
 :8129 watcher are running either way.
+
+## 5. What `Standalone-Info.plist` owns (read this before blaming Package.swift)
+
+The workflow builds the executable with `xcodebuild` and then assembles
+`Payload/SentinelCam.app` by hand: the executable, `PkgInfo`, and
+`Standalone-Info.plist` — nothing else. So the plist is the **only** thing the
+device sees, and every `.iOSApplication` argument in `Package.swift`
+(`supportedDeviceFamilies:`, `supportedInterfaceOrientations:`, `appIcon:`,
+`displayVersion:`) is inert for this build path. Consequences learned the hard
+way:
+
+- **iPad looked like iPhone through v33.** The plist carried
+  `UISupportedDeviceFamilies = [1,2]` — the manifest's argument *name*, not an
+  Info.plist key — so iOS applied its iPhone-only default and every iPad ran
+  the app in iPhone compatibility mode (phone-sized scene, grey letterbox
+  border, 1x/2x zoom pill). The key iOS reads is `UIDeviceFamily`; v34 sets it.
+  Orientations are the same story and already use the real keys
+  (`UISupportedInterfaceOrientations`, `…~ipad`).
+- There is no `CFBundleIcons` and no asset catalog in the bundle, so the icon on
+  the Home Screen is the generic one. Cosmetic, and a separate change (add a
+  real `AppIcon60x2@2x.png` + `CFBundleIcons` and copy it in the `Package IPA`
+  step).
+- `CFBundleShortVersionString` is still static `0.1.0`, so the build on the
+  device is identified by the `vNN:` commit subject and by
+  `ios\_dist\vNN\BUILD-INFO.txt`, never by an on-screen version.
+
+Verify what shipped instead of reasoning about it:
+
+```
+python -c "import zipfile,plistlib,sys; d=plistlib.loads(zipfile.ZipFile(sys.argv[1]).read('Payload/SentinelCam.app/Info.plist')); print(sorted(d)); print(d.get('UIDeviceFamily'))" _dist/v34/SentinelCam.ipa
+```
+
+## 6. Verifying a device run
+
+`powershell -File D:\CameraSoftware\tools\ios_evidence\capture_live_syslog.ps1
+-Seconds 240` takes the log (filtered on-device to the live-pipeline
+signatures) and prints the counts. Since v34 the telemetry line is
+`pos=…s buffered=…s latency=…s backlog=…KB state=1 rate=… ps=WxH empty=0
+keepup=1` — all public, all previously `<private>`. Grading table for a run:
+`D:\CameraSoftware\.setup\out\IOS-V34-RUN.md`.
+
