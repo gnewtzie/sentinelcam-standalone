@@ -350,7 +350,19 @@ final class LiveStreamImpl: LiveStreamEngine {
         // AVPlayer one (LivePlayerFactory's R9 first-build check). The
         // engine replaces currentItem on every re-prepare, so the tuning
         // has to travel with the item or it would be lost each time.
-        item.preferredForwardBufferDuration = 1.0   // ≈ one fragment
+        //
+        // 4.0 s, not 1.0 s (2026-12-22): the old value asked AVFoundation
+        // to sit HALF a fragment behind the live edge. The tap cuts one
+        // ~2 s fragment every ~2 s at media/wall ratio 1.00, so a 1 s
+        // forward buffer means the first jittered arrival empties the item
+        // and the tile buffers. This is the cushion the web client now
+        // holds too (1.8/3.4 s band, tools/live.html), and it is the
+        // ceiling LiveLatencyGuard's tiers are cut against: the guard can
+        // only protect a cushion the player is allowed to hold. It is a
+        // buffer-target hint, not a stall threshold, and
+        // automaticallyWaitsToMinimizeStalling stays false, so first frame
+        // does not wait for 4 s of data.
+        item.preferredForwardBufferDuration = 4.0   // >= two 2 s fragments
         // Diagnostic: a failed item is otherwise invisible (black tile,
         // no SCLive line). Log status + error; observer is tied to the
         // item and invalidated when it is replaced/deallocated.

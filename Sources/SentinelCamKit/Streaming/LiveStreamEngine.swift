@@ -104,7 +104,7 @@ public protocol LiveStreamEngine: AnyObject {
     /// (Android parity: LiveStream constructed it inline).
     var buffer: FragmentBuffer { get }
     /// The live-tuned player (automaticallyWaitsToMinimizeStalling false,
-    /// volume per factory `muted`; preferredForwardBufferDuration 1.0 is
+    /// volume per factory `muted`; preferredForwardBufferDuration 4.0 is
     /// set on each AVPlayerItem by the engine, since that property belongs
     /// to the item, not the player). Screens wrap it in ONE AVPlayerLayer
     /// (`.resizeAspect`) and never re-prepare it (addendum 2).
