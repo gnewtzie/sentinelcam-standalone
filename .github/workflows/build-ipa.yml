@@ -12,13 +12,32 @@ name: Build SentinelCam IPA (unsigned, device)
 #
 # Trigger: manual (workflow_dispatch) — push trigger left off so builds only
 # happen on purpose.
+#
+# READING A RED BUILD (2026-12-22): GitHub's hosted macOS runners have been
+# capacity-starved since November 2026. A job that sits "queued" for ~15 min and
+# then ends `cancelled` with ZERO steps and no logs (`gh run view --log` says
+# `log not found`) never had a runner assigned — that is NOT a build failure and
+# nothing in this workflow or in the Swift sources caused it. Re-dispatch (it
+# costs no build minutes because nothing ran), or pick another pool with the
+# `runner` input below. The pool must ship Xcode 16+ — Package.swift is
+# swift-tools-version 6.0, which older images cannot even parse — so the only
+# sane labels are `macos-15` and `macos-latest`.
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner label (switch pool if macOS arm64 is starved)'
+        required: false
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-latest
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
