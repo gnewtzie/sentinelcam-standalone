@@ -393,8 +393,13 @@ final class LiveStreamImpl: LiveStreamEngine {
             }
             guard let self else { return }
             if raw == 1 {
-                // readyToPlay: the failure streak is over.
-                self.wsQueue.async { self.itemFailures = 0 }
+                // readyToPlay: the failure streak is over, and no recovery is
+                // in flight for this item any more — clear both so a later
+                // failure in this engine's life is handled again.
+                self.wsQueue.async {
+                    self.itemFailures = 0
+                    self.failureRecoveryScheduled = false
+                }
             } else if raw == 2 {
                 self.scheduleFailureRecovery(item)
             }
@@ -438,6 +443,7 @@ final class LiveStreamImpl: LiveStreamEngine {
             let n = self.itemFailures
             if n >= Self.failureReconnectThreshold {
                 self.itemFailures = 0
+                self.failureRecoveryScheduled = false
                 SCLog.live.info("\(self.cameraId, privacy: .public) item failed \(n)x in a row: reconnect for a fresh init segment")
                 self.reconnectLocked(reason: "item failed \(n)x in a row")
                 return
@@ -446,8 +452,17 @@ final class LiveStreamImpl: LiveStreamEngine {
             SCLog.live.info("\(self.cameraId, privacy: .public) item failed: re-prepare in \(String(format: "%.0f", delay), privacy: .public)s (failure #\(n))")
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
-                guard self.player.currentItem === item else { return }   // already replaced
+                let replaced = self.player.currentItem !== item
+                // Release the in-flight flag on BOTH paths. Leaving it set when
+                // the item turned out to be replaced under us (a starvation
+                // re-prepare or a mid-stream restart got there first) would
+                // disable failure recovery for the rest of this engine's life,
+                // which is the opposite of what the ladder is for.
                 self.wsQueue.async { self.failureRecoveryScheduled = false }
+                guard !replaced else {
+                    SCLog.live.info("\(self.cameraId, privacy: .public) failure recovery: item already replaced, nothing to do")
+                    return
+                }
                 self.performRePrepare()
             }
         }
