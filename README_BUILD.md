@@ -111,6 +111,12 @@ way:
   border, 1x/2x zoom pill). The key iOS reads is `UIDeviceFamily`; v34 sets it.
   Orientations are the same story and already use the real keys
   (`UISupportedInterfaceOrientations`, `…~ipad`).
+- No shipped IPA has ever carried `UILaunchStoryboardName` or `UILaunchScreen`
+  (measured across v33–v35 with the script below). The app builds its window
+  programmatically so it launches fine, but iOS has no iPad-sized launch surface
+  to size the scene from — if an iPad still shows scaled/letterboxed presentation
+  after `UIDeviceFamily` is fixed, this is the next thing to add, and it is a new
+  variable, so change it alone.
 - There is no `CFBundleIcons` and no asset catalog in the bundle, so the icon on
   the Home Screen is the generic one. Cosmetic, and a separate change (add a
   real `AppIcon60x2@2x.png` + `CFBundleIcons` and copy it in the `Package IPA`
@@ -123,6 +129,14 @@ Verify what shipped instead of reasoning about it:
 
 ```
 python -c "import zipfile,plistlib,sys; d=plistlib.loads(zipfile.ZipFile(sys.argv[1]).read('Payload/SentinelCam.app/Info.plist')); print(sorted(d)); print(d.get('UIDeviceFamily'))" _dist/v34/SentinelCam.ipa
+```
+
+Same check on Windows, across several archived builds at once (it parses
+`<key>` elements — do not byte-search the XML, the explanatory comment names the
+bogus key and produces a false positive):
+
+```
+powershell -File D:\CameraSoftware\tools\ios_evidence\inspect_ipa_plist.ps1 -Ipa _dist\v33\SentinelCam.ipa,_dist\v36\SentinelCam.ipa
 ```
 
 ## 6. Verifying a device run
