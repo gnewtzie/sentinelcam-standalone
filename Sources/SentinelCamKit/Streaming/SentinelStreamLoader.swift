@@ -89,6 +89,11 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// v40: absolute host time of the last content-information answer, so a
     /// renewal line can show how long the promise actually held.
     private var lastInfoFilledMs = 0
+    /// v41: the `contentLength` of the last content-information answer
+    /// (`-1` = none yet). Logged on every data request as `pubLen=` so a huge
+    /// `len=` can be blamed on our own sentinel or on a length AVFoundation
+    /// cached earlier — `AVAssetResourceLoadingDataRequest` cannot report it.
+    private var lastPublishedLength: Int64 = -1
 
     /// Monotonic host clock (ms) — same basis as LiveStreamImpl's timers.
     private static func nowMs() -> Int {
@@ -326,11 +331,12 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             info.contentLength = published
             info.renewalDate = Date().addingTimeInterval(5)
             info.isByteRangeAccessSupported = true
+            self.lastPublishedLength = published
             self.lastInfoFilledMs = Self.nowMs()
             // Flags are printed as READ BACK, not as literals: v40's line hardcoded
             // `range=NO, entireLenOnDemand=NO`, which printed NO whatever the OS
             // had actually settled on.
-            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(published, privacy: .public) frontier=\(frontier, privacy: .public) cap=\(Self.liveLengthCapBytes, privacy: .public) renewal=+5s, range=\(info.isByteRangeAccessSupported, privacy: .public) lenKnown=\(info.isEntireLengthKnown, privacy: .public) lenOnDemand=\(info.isEntireLengthAvailableOnDemand, privacy: .public), serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(published, privacy: .public) frontier=\(frontier, privacy: .public) cap=\(Self.liveLengthCapBytes, privacy: .public) renewal=+5s, range=\(info.isByteRangeAccessSupported, privacy: .public) lenOnDemand=\(info.isEntireLengthAvailableOnDemand, privacy: .public), serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
         }
 
         guard let dataRequest = loadingRequest.dataRequest else {
@@ -343,12 +349,15 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
 
         let offset = Int(dataRequest.currentOffset)
         let wanted = dataRequest.requestedLength
-        // v41: `expLen` is what AVFoundation believes the document is (our
-        // published contentLength, read back through the request) and `delayed`
-        // whether it parked the request before asking. v40's line could not tell
-        // a 2 GB ask caused by our sentinel apart from one caused by a stale
-        // cached length, which is the distinction the whole v41 change rests on.
-        SCLog.live.info("\(self.cameraId, privacy: .public) loader data req off=\(offset) len=\(wanted) toEnd=\(dataRequest.requestsAllDataToEndOfResource, privacy: .public) expLen=\(dataRequest.expectedContentLength, privacy: .public) delayed=\(dataRequest.isDelayed, privacy: .public) servedCursor=\(self.servedBytes, privacy: .public)")
+        // v41: `pubLen` is the contentLength WE last published for this asset
+        // (`-1` = never answered), so a 2 GB ask can be attributed to our own
+        // sentinel rather than to a length AVFoundation cached from an earlier
+        // answer — the distinction the whole v41 change rests on, and one v40's
+        // line could not make. (`AVAssetResourceLoadingDataRequest` exposes only
+        // currentOffset/requestedLength/requestsAllDataToEndOfResource — there is
+        // no expectedContentLength to read back, unlike the content-info request,
+        // which is why the flags print there instead.)
+        SCLog.live.info("\(self.cameraId, privacy: .public) loader data req off=\(offset) len=\(wanted) toEnd=\(dataRequest.requestsAllDataToEndOfResource, privacy: .public) pubLen=\(self.lastPublishedLength, privacy: .public) servedCursor=\(self.servedBytes, privacy: .public)")
         // v25: probe read (the on-device sniff is off=0 len=2 toEnd=false,
         // followed 4 ms later by the real read off=0 len=2147483647
         // toEnd=true). Serve it from the buffer WITHOUT consuming, so the
