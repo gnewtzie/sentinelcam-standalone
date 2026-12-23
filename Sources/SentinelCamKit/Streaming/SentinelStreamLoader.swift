@@ -99,12 +99,20 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// consuming the buffer cursor (peek), so the follow-up
     /// full-range read at offset 0 still matches the cursor.
     private static let sniffMaxBytes = 64
-    /// v39 (2026-12-23): the length a LIVE tap reports - "unknown", not "what
-    /// happens to be buffered". Reporting the buffered frontier is what made
-    /// AVFoundation read the frontier as a complete file, take EOF, and fail
-    /// the item with `AVFoundationErrorDomain/-11829 Cannot Open`; see the
-    /// content-information branch of handle() for the full v38 evidence.
+    /// v39 (2026-12-23): the length a LIVE tap reports before ANY byte has
+    /// arrived - "unknown", because there is nothing to report yet. v41 put the
+    /// acquired frontier back as the length once bytes exist (see the
+    /// content-information branch of handle()); this value survives only for the
+    /// probe-before-bytes case, where publishing 0 would look like an empty file.
     private static let liveContentLength = Int64(Int32.max)
+    /// v41 (2026-12-23): how far ahead of the read cursor a published length may
+    /// run. The loader only ever finishes a request it can deliver IN FULL (v22
+    /// rule), so a length is a promise: at ~55 KB/s per tile a 512 KB promise is
+    /// keepable inside a few seconds, a 33 MB one (v37's frontier) is not and
+    /// dies in the CoreMedia request timeout instead. The renewalDate re-query
+    /// grows the window again ~5 s later, which is how the parser keeps chasing
+    /// a growing live tap without ever being handed an unsatisfiable document.
+    private static let liveLengthCapBytes = 512 * 1024
     /// v28 backstop: a data request THIS far ahead of the read cursor is
     /// not a sequential read — it is AVFoundation's epoch-media-time →
     /// byte-offset seek degenerating to the identity map (observed
@@ -262,72 +270,67 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         // (AVFileType.mp4.rawValue = "public.mpeg-4"), not a MIME string.
         if let info = loadingRequest.contentInformationRequest {
             info.contentType = AVFileType.mp4.rawValue
-            // v30 (2026-12-21, RESEARCH-2026-12-20 rank #2) reported the length
-            // of the ACQUIRED portion instead of Int32.max, on the theory that a
-            // 2 GB window gave the FormatReader a bogus media-time→byte mapping
-            // to anchor against. v39 reverted that - see the v39 note below: the
-            // frontier length turned the live tap into a finite document and
-            // blacked tiles at random. What v30 kept and v39 keeps is the
-            // renewalDate, so AVPlayer re-queries content info every ~4-6 s.
-            // v39 (2026-12-23, `.setup/out/syslog-v38blank.log`): back to the
-            // unknown-length sentinel, and the on-device log says why. With
-            // v30's frontier length, whether a tile played was decided by a
-            // RACE between AVFoundation's content-info probe and the first WS
-            // bytes.
+            // v41 (2026-12-23) — the content-information ANSWER is what decides
+            // whether a tile ever presents, and every build since v37 has been
+            // black for the same reason. Diff of the cold-start capture
+            // `tools/ios_evidence/v40cold.log` (v40, seven cameras, 70 s, zero
+            // presentations) against the last run that put pictures on screen,
+            // `tools/ios_evidence/v33syslog.log`, using `tools/ios_evidence/reqcmp.py`:
             //
-            //   probe first (frontier 0, so the sentinel): `data req off=0
-            //   len=2147483647` held open, fed forever, tile plays;
-            //   bytes first (frontier > 0, so a finite length): AVFoundation
-            //   treats the live tap as a COMPLETE file of exactly that size,
-            //   asks for one bounded run of the whole frontier
-            //   (`data req off=0 len=106314`), we serve every byte and
-            //   finishLoading() - an EOF the live tap never actually reaches -
-            //   and on EOF it cannot open the presentation:
-            //   `item status=2 err=Cannot Open
-            //   AVFoundationErrorDomain/-11829` (underlying -12848).
+            //   v33 — length = acquired frontier, renewalDate +5 s, ranges ON:
+            //     `content-info filled (len=787 frontier=787 renewal=+5s range=YES)`
+            //     → AVFoundation asks for bounded runs of exactly the published
+            //     length (`data req off=0 len=108931`, `215617`, `255882` …), the
+            //     loader delivers each one whole, `loader finish` fires 68×, and
+            //     the tile plays: `behindshop pos=5.4s buffered=122.1s rate=1.00
+            //     ps=1440x1080 empty=0 keepup=1`.
+            //   v37/v38 — v37's flip (ranges OFF, isEntireLengthAvailableOnDemand
+            //     NO), length still the frontier: one bounded run of the WHOLE
+            //     frontier (`data req off=0 len=33027632`), served, finished — an
+            //     EOF the live tap never really reaches — and the item died
+            //     `AVFoundationErrorDomain/-11829` Cannot Open (underlying -12848).
+            //   v40 — v39's 2 GB sentinel on top of v37's flip: AVFoundation asks
+            //     for ONE bounded 2 GB run (`data req off=0 len=2147483647
+            //     toEnd=false`) that pump() can never complete, because it only
+            //     finishes a request when `delivered == length` (v22 rule). So
+            //     `loader finish` = 0 on all seven cameras, the parser never sees
+            //     end-of-data, the item sits `st=0 ranges=0 empty=1 pres=0x0`,
+            //     CoreMedia cancels the held request (`curlh_cancelRequestOnQueue`)
+            //     and the item dies `AVFoundationErrorDomain/-11819` Cannot Play
+            //     Movie — 845 heartbeats, 108 MB served, nothing ever drawn.
             //
-            // Seven grid tiles start simultaneously, so several lose that race
-            // on every app load, and they re-enter the same state on every
-            // retry (the v38 log repeats it at 106314, 198861 and 179183 bytes
-            // for `driveway`/`shopcam` while their sockets keep delivering
-            // frames) - the tile stays black until something else resets the
-            // buffer. A second viewer forcing the hub to re-send an init
-            // segment does exactly that, which is why "I clicked the camera on
-            // the web page and it started working on the iPad" was reproducible
-            // per camera.
+            // v41 restores the v33 answer and keeps ONE new idea: the published
+            // length is capped at what the loader can hand over in a few seconds
+            // (`liveLengthCapBytes`). Publishing a raw frontier is also what
+            // blacked v37/v38 — a 33 MB request is technically completable but
+            // takes minutes at wire speed, so it dies in the CoreMedia timeout
+            // anyway. A capped length is always completable, and renewalDate lets
+            // AVFoundation re-query and grow it again ~5 s later.
             //
-            // v37's `isEntireLengthAvailableOnDemand = false` + no byte ranges
-            // stay, and they are what make the sentinel safe again: v30's
-            // stated worry (a 2 GB window for the epoch-media-time -> byte-offset
-            // seek) needs range access to act on, v37 removed it, and
-            // LiveStreamImpl.normalizeTfdt removes the seek itself. One variable
-            // changed on purpose: only the reported length.
+            // The rewind v37 was afraid of — the reason it flipped these two knobs
+            // — is real but narrower than the fix: `v37-black-tiles-raw.log` shows
+            // the FormatReader taking EOF at a 33 MB frontier, rewinding, and
+            // re-asking `off=0` (`loader re-read @0 (cursor 33027632)`), which rule
+            // 4 cannot serve because the ring retains nothing behind the cursor.
+            // That is a BIG-frontier symptom, not a range-support symptom: v33 ran
+            // ranges ON at 787 B–256 KB frontiers all day and never re-read, and
+            // the cap above keeps every request inside that same band. `LiveStream-
+            // Impl.normalizeTfdt` also removes the epoch-media-time → byte-offset
+            // seek that needed range access to act on in the first place. If
+            // `loader re-read @0` comes back on a future run, that is the signal to
+            // revisit this — not a reason to leave seven tiles black.
             let frontier = self.servedBytes + buffer.available()
-            info.contentLength = Self.liveContentLength
+            let deliverable = self.servedBytes + Self.liveLengthCapBytes
+            let published: Int64 = frontier == 0 ? Self.liveContentLength
+                                                 : Int64(Swift.min(frontier, deliverable))
+            info.contentLength = published
             info.renewalDate = Date().addingTimeInterval(5)
-            // v37 (2026-12-23, iPad black-tile capture `tools/ios_evidence/_raw2.log`):
-            // publishing the acquired frontier as the length while also claiming
-            // byte-range access let the FormatReader treat the live tap as a
-            // COMPLETE file of exactly that size. It asked for one bounded run of
-            // the whole frontier (`data req off=0 len=33027632 toEnd=false`), we
-            // served every byte and finished, and on EOF it rewound and re-asked
-            // for offset 0 (`loader re-read @0 (cursor 33027632)`) — rule 3, there
-            // is nothing behind the cursor. That request stayed unanswered until
-            // CoreMedia timed it out (`item status=2 errdom=NSURLErrorDomain/-1001`),
-            // the re-prepare came back `AVFoundationErrorDomain/-11829 Cannot
-            // Open`, and the tile sat at `pos=0.1s buffered=0.1s rate=0.00` with a
-            // 33 MB WS backlog — the black tile the user sees. After a re-prepare
-            // the same shape repeated at the smaller frontier (2.1 MB), i.e. every
-            // retry died the same way. A live tap is not a rewindable document, so
-            // stop saying it is: `isEntireLengthAvailableOnDemand = false` (iOS
-            // 16+) says the bytes are not all immediately available, and dropping
-            // range support removes the rewind that range support licensed. The
-            // frontier length + renewalDate stay, because that is the progressive
-            // recipe that lets the parser keep following a growing stream.
-            info.isEntireLengthAvailableOnDemand = false
-            info.isByteRangeAccessSupported = false
+            info.isByteRangeAccessSupported = true
             self.lastInfoFilledMs = Self.nowMs()
-            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(info.contentLength, privacy: .public) frontier=\(frontier, privacy: .public) renewal=+5s, range=NO, entireLenOnDemand=NO, serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
+            // Flags are printed as READ BACK, not as literals: v40's line hardcoded
+            // `range=NO, entireLenOnDemand=NO`, which printed NO whatever the OS
+            // had actually settled on.
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(published, privacy: .public) frontier=\(frontier, privacy: .public) cap=\(Self.liveLengthCapBytes, privacy: .public) renewal=+5s, range=\(info.isByteRangeAccessSupported, privacy: .public) lenKnown=\(info.isEntireLengthKnown, privacy: .public) lenOnDemand=\(info.isEntireLengthAvailableOnDemand, privacy: .public), serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
         }
 
         guard let dataRequest = loadingRequest.dataRequest else {
@@ -340,7 +343,12 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
 
         let offset = Int(dataRequest.currentOffset)
         let wanted = dataRequest.requestedLength
-        SCLog.live.info("\(self.cameraId, privacy: .public) loader data req off=\(offset) len=\(wanted) toEnd=\(dataRequest.requestsAllDataToEndOfResource, privacy: .public) servedCursor=\(self.servedBytes, privacy: .public)")
+        // v41: `expLen` is what AVFoundation believes the document is (our
+        // published contentLength, read back through the request) and `delayed`
+        // whether it parked the request before asking. v40's line could not tell
+        // a 2 GB ask caused by our sentinel apart from one caused by a stale
+        // cached length, which is the distinction the whole v41 change rests on.
+        SCLog.live.info("\(self.cameraId, privacy: .public) loader data req off=\(offset) len=\(wanted) toEnd=\(dataRequest.requestsAllDataToEndOfResource, privacy: .public) expLen=\(dataRequest.expectedContentLength, privacy: .public) delayed=\(dataRequest.isDelayed, privacy: .public) servedCursor=\(self.servedBytes, privacy: .public)")
         // v25: probe read (the on-device sniff is off=0 len=2 toEnd=false,
         // followed 4 ms later by the real read off=0 len=2147483647
         // toEnd=true). Serve it from the buffer WITHOUT consuming, so the
