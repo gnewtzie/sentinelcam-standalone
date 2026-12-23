@@ -78,6 +78,14 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// slot that is never retained is a request that can be freed while
     /// the wire is still filling it.
     private var pending: PendingRequest?
+    /// v42 (2026-12-23, `tools/ios_evidence/v41cold.log`): a content-information
+    /// request that arrived BEFORE the live tap had a single byte, plus its sniff.
+    /// At `frontier == 0` the only length available to publish is the 2 GB
+    /// sentinel, and that first answer is what the whole session gets read
+    /// against — so the answer waits here until `feed()` lands real bytes, and
+    /// `answerPendingInfo()` gives it from the top of `pump()`, ahead of the data
+    /// slot (the sniff is answered at the cursor it asked for, not behind it).
+    private var pendingInfo: PendingRequest?
     /// Monotonic count of respond() calls — only used to throttle
     /// diagnostic logging (first 30, then every 200th).
     private var serveCount = 0
@@ -143,6 +151,11 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         /// v31: probe (sniff) requests must be served NON-consuming,
         /// even when they had to wait for bytes — see handle()/pump().
         var probe = false
+        /// v42: true once this request's `contentInformationRequest` has been
+        /// filled. A request may be answered exactly once (rule 2), so a slot
+        /// that is re-homed into `pendingInfo` after its content info already
+        /// went out must not publish a second length.
+        var infoAnswered = false
     }
 
     init(buffer: FragmentBuffer, cameraId: String, queue: DispatchQueue) {
@@ -179,7 +192,13 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     ) {
         loaderQueue.async { [weak self] in
             guard let self else { return }
-            SCLog.live.info("\(self.cameraId, privacy: .public) loader cancel (had slot: \(self.pending != nil, privacy: .public))")
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader cancel (had slot: \(self.pending != nil, privacy: .public) hadHeldInfo: \(self.pendingInfo != nil, privacy: .public))")
+            if let held = self.pendingInfo, held.request === loadingRequest {
+                // v42: a parked answer that the peer walked away from. The cancel
+                // IS the answer for rule 2 — never fill or finish it afterwards.
+                self.pendingInfo = nil
+                return
+            }
             guard let p = self.pending,
                   p.request === loadingRequest else { return }
             self.pending = nil
@@ -273,6 +292,44 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         // -12847 (FileNotRecognized) 4 ms after the sniff → no further
         // requests, ever. SO 24746453 confirms: contentType must be a UTI
         // (AVFileType.mp4.rawValue = "public.mpeg-4"), not a MIME string.
+        // v42 (2026-12-23, `tools/ios_evidence/v41cold.log`, seven black tiles):
+        // the FIRST content-information answer decides the rest of the session,
+        // and on a cold start it was the only one the loader ever gave — at
+        // `frontier=0`, so it carried the 2 GB sentinel, and AVFoundation read
+        // that as the document size: one `off=0 len=2147483647` request that
+        // pump() cannot complete (`delivered` reaching 2 147 483 647 is not a
+        // thing that happens on a live tap). Result in v41: `loader finish` = 0,
+        // 1.3–11 MB served per camera, `st=0 ranges=0 pres=0x0 pos=0.0` for the
+        // whole capture. `errgrep.py` found no error at all — the item is not
+        // failing, it is waiting for an end of data that v41 promised.
+        //
+        // The last build that put pictures on screen never made that promise
+        // before it had bytes. Every v33 answer is `len=787 frontier=787`-shaped
+        // and its sniff comes from real data (`loader sniff served +2B (peek,
+        // cursor held at 0)`) — 68 finishes, 73 distinct bounded request lengths,
+        // `pos=5.4s buffered=122.1s ps=1440x1080`.
+        //
+        // So: a live tap does not answer "how long are you?" while it has zero
+        // bytes. The request is claimed (return true) and parked in
+        // `pendingInfo`; the first `feed()` answers it through
+        // `answerPendingInfo()` with a real, deliverable length and peeks its
+        // sniff off the same cursor. The hold is bounded by the wire, not a
+        // timer: a camera that never produces a frame gets CoreMedia's cancel
+        // (`didCancel` retires the slot) and the engine's starvation watchdog
+        // re-prepares — the same lifecycle any other dead-camera case already
+        // has, and rule 2 still holds because a cancel is the one answer that
+        // needs none.
+        if servedBytes + buffer.available() == 0,
+           pendingInfo == nil,
+           loadingRequest.contentInformationRequest != nil,
+           probeShaped(loadingRequest) {
+            pendingInfo = PendingRequest(request: loadingRequest,
+                                         length: loadingRequest.dataRequest?.requestedLength ?? 0,
+                                         gen: generation,
+                                         probe: true)
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info HELD (frontier=0 — no byte yet, 2 GB sentinel withheld; hasDataReq=\(loadingRequest.dataRequest != nil, privacy: .public) wantLen=\(loadingRequest.dataRequest?.requestedLength ?? -1, privacy: .public) servedCursor=\(self.servedBytes, privacy: .public))")
+            return
+        }
         if let info = loadingRequest.contentInformationRequest {
             info.contentType = AVFileType.mp4.rawValue
             // v41 (2026-12-23) — the content-information ANSWER is what decides
@@ -324,19 +381,7 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             // seek that needed range access to act on in the first place. If
             // `loader re-read @0` comes back on a future run, that is the signal to
             // revisit this — not a reason to leave seven tiles black.
-            let frontier = self.servedBytes + buffer.available()
-            let deliverable = self.servedBytes + Self.liveLengthCapBytes
-            let published: Int64 = frontier == 0 ? Self.liveContentLength
-                                                 : Int64(Swift.min(frontier, deliverable))
-            info.contentLength = published
-            info.renewalDate = Date().addingTimeInterval(5)
-            info.isByteRangeAccessSupported = true
-            self.lastPublishedLength = published
-            self.lastInfoFilledMs = Self.nowMs()
-            // Flags are printed as READ BACK, not as literals: v40's line hardcoded
-            // `range=NO, entireLenOnDemand=NO`, which printed NO whatever the OS
-            // had actually settled on.
-            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(published, privacy: .public) frontier=\(frontier, privacy: .public) cap=\(Self.liveLengthCapBytes, privacy: .public) renewal=+5s, range=\(info.isByteRangeAccessSupported, privacy: .public) lenOnDemand=\(info.isEntireLengthAvailableOnDemand, privacy: .public), serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
+            publishContentInfo(info, frontier: self.servedBytes + buffer.available())
         }
 
         guard let dataRequest = loadingRequest.dataRequest else {
@@ -402,10 +447,110 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         // slot (v22: finishLoading, not silent replacement — an abandoned
         // open request is a loader that never answers again).
         if let old = pending, old.request !== loadingRequest {
-            old.request.finishLoading()
+            if old.probe && old.delivered == 0 && pendingInfo == nil {
+                // v42: an unanswered sniff must never be closed with zero bytes.
+                // That is exactly what blacked v41 — behindshop's slot shows it:
+                //   14:50:36.403 content-info filled len=2147483647 frontier=0
+                //   14:50:36.403 data req off=0 len=2 pubLen=2147483647 cursor=0
+                //   14:50:37.757 diag#1 pend=786/2147483647 serves=1
+                // i.e. the follow-up 2 GB read took the slot 1.4 s later and the
+                // old code finished the sniff with NOTHING delivered. No `sniff
+                // served` line ever followed on 5 of 7 cameras: AVFoundation was
+                // told "here are your bytes" and handed none. Content info for
+                // this request is already filled, so it only needs its 2 bytes —
+                // re-home it and let `answerPendingInfo()` peek them on the next
+                // feed(), while the cursor is still at the offset it asked for.
+                pendingInfo = PendingRequest(request: old.request,
+                                             length: old.length,
+                                             gen: old.gen,
+                                             probe: true,
+                                             infoAnswered: true)
+                SCLog.live.info("\(self.cameraId, privacy: .public) loader sniff re-homed (slot taken by new request, 0B delivered — held for bytes)")
+            } else {
+                old.request.finishLoading()
+            }
         }
-        pending = PendingRequest(request: loadingRequest, length: wanted, gen: generation, probe: probe)
+        pending = PendingRequest(request: loadingRequest,
+                                 length: wanted,
+                                 gen: generation,
+                                 probe: probe,
+                                 infoAnswered: loadingRequest.contentInformationRequest != nil)
         pump()
+    }
+
+    /// Publish the content information of a live tap: a length this loader can
+    /// actually deliver, byte ranges on, and a renewal window.
+    ///
+    /// v42 pulls it out of `handle()` because it is now answered from two places:
+    /// straight away when bytes already exist, and from `answerPendingInfo()`
+    /// when the request had to wait for the first fragment. Same numbers either
+    /// way, so a device log cannot tell the two paths apart except by ordering.
+    private func publishContentInfo(
+        _ info: AVAssetResourceLoadingContentInformationRequest,
+        frontier: Int
+    ) {
+        let deliverable = self.servedBytes + Self.liveLengthCapBytes
+        let published: Int64 = frontier == 0 ? Self.liveContentLength
+                                             : Int64(Swift.min(frontier, deliverable))
+        info.contentLength = published
+        info.renewalDate = Date().addingTimeInterval(5)
+        info.isByteRangeAccessSupported = true
+        self.lastPublishedLength = published
+        self.lastInfoFilledMs = Self.nowMs()
+        // Flags are printed as READ BACK, not as literals: v40's line hardcoded
+        // `range=NO, entireLenOnDemand=NO`, which printed NO whatever the OS
+        // had actually settled on. v41's read-back settled the open question —
+        // `isEntireLengthAvailableOnDemand` is false on every answer, in v33
+        // (picture) exactly as in v41 (black), so it is not the differentiator.
+        SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(published, privacy: .public) frontier=\(frontier, privacy: .public) cap=\(Self.liveLengthCapBytes, privacy: .public) renewal=+5s, range=\(info.isByteRangeAccessSupported, privacy: .public) lenOnDemand=\(info.isEntireLengthAvailableOnDemand, privacy: .public), serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
+    }
+
+    /// v42: is this request the one AVFoundation always leads with — content
+    /// information plus a sniff at the cursor (`off=0 len=2`), or content
+    /// information alone? Only that shape is worth withholding: it is the
+    /// request whose answer sets the length the rest of the session is read
+    /// against, and answering it with no bytes in hand is what v41 got wrong.
+    private func probeShaped(_ request: AVAssetResourceLoadingRequest) -> Bool {
+        guard let dataRequest = request.dataRequest else { return true }
+        return Int(dataRequest.currentOffset) == self.servedBytes
+            && dataRequest.requestedLength <= Self.sniffMaxBytes
+    }
+
+    /// v42: answer a content-information request parked at `frontier == 0`, and
+    /// serve its sniff in the same breath.
+    ///
+    /// Called at the TOP of `pump()`, before the data slot is allowed to consume,
+    /// so the sniff is peeked while the cursor still sits at the offset the sniff
+    /// asked for; answering it later would put those bytes behind the cursor and
+    /// rule 4 makes them unrecoverable. `feed()` runs after every buffer write,
+    /// so the hold lasts one fragment — milliseconds on a live camera.
+    private func answerPendingInfo() {
+        guard let held = pendingInfo else { return }
+        guard held.gen == self.generation else {
+            self.pendingInfo = nil
+            return
+        }
+        let frontier = self.servedBytes + self.buffer.available()
+        guard frontier > 0 else { return }   // still no byte: keep the promise unmade
+        if !held.infoAnswered, let info = held.request.contentInformationRequest {
+            publishContentInfo(info, frontier: frontier)
+            // The length is out; only the sniff bytes are still missing (a
+            // one-byte first fragment is enough to publish and not enough to
+            // peek). Record that so the next pump() does not publish twice.
+            self.pendingInfo?.infoAnswered = true
+        }
+        guard let dataRequest = held.request.dataRequest else {
+            self.pendingInfo = nil
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info req (finished, after hold)")
+            held.request.finishLoading()
+            return
+        }
+        let slice = self.buffer.peekData(held.length)
+        guard slice.count == held.length else { return }   // partial sniff: stay held
+        dataRequest.respond(with: slice)
+        self.pendingInfo = nil
+        SCLog.live.info("\(self.cameraId, privacy: .public) loader sniff served +\(slice.count)B (peek, held info, cursor held at \(self.servedBytes, privacy: .public))")
+        held.request.finishLoading()
     }
 
     /// Called by the ENGINE after every `buffer.write` (WS queue): hop to
@@ -448,6 +593,9 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// Stays open on short data (rule 3: pending, not EOF); finishes only
     /// on full delivery, retirement (reset), or peer cancel (didCancel).
     private func pump() {
+        // v42: a parked content-information/sniff answer goes first, ahead of the
+        // data slot, or the bytes it needs end up behind the read cursor.
+        answerPendingInfo()
         guard let p = self.pending else { return }
         guard p.gen == self.generation else {
             // Retired by reset(): drop the stale slot.
@@ -544,6 +692,7 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             self.generation += 1
             self.servedBytes = 0
             self.pending = nil
+            self.pendingInfo = nil
         }
     }
 }
