@@ -6,7 +6,9 @@ import os
 // MARK: - LiveStreamImpl (port of LiveStream.kt + WsDataSource/LivePlayer glue)
 //
 // Live fMP4-over-WebSocket stream client: URLSessionWebSocketTask to
-// {base}/api/v1/cameras/{id}/live/ws?token=&res=1080, JSON control
+// {base}/api/v1/cameras/{id}/live/ws?token=&res=<what this surface asked for>
+// (LiveResAsk.grid / LiveResAsk.detail — see LiveStreamEngineFactory for why the
+// hub cares), JSON control
 // frames (hello, motion, log, offline, capture) and binary fMP4 frames
 // fed into FragmentBuffer, drained by SentinelStreamLoader into the
 // engine-owned AVPlayer. Conforms to the shared LiveStreamEngine
