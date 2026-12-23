@@ -31,15 +31,19 @@ import Foundation
 //      where ApiClient is the streams team's concrete
 //      ApiClientProtocol conformance (Data/ApiClientProtocol.swift).
 //    - INJECTS THE ENGINE FACTORY — the single construction seam:
-//        app.streamEngineFactory = { serverUrl, cameraId, token, muted in
+//        app.streamEngineFactory = { serverUrl, cameraId, token, muted, res in
 //            LiveStreamFactory.make(serverUrl: serverUrl, cameraId: cameraId,
-//                                   token: token, res: "1080",
+//                                   token: token, res: res,
 //                                   muted: muted, feeder: .resourceLoader)
 //        }
-//      res is pinned to "1080" (main-channel transcode; the sub-feed's
-//      fragments lack clean IDR boundaries — PLAN §17, the 2026-12-13
-//      starved-decoder lesson). muted comes from the caller: grid tiles
-//      true, detail screen false.
+//      res comes from the caller too, per surface: grid tiles ask the 360 rung
+//      (LiveResAsk.grid), the maximized detail screen asks 1080. The hub builds
+//      one shared tap per camera for the largest ask among its viewers and
+//      re-inits it for everyone when that ask changes, so pinning every surface
+//      to 1080 made a tablet's grid flip all seven cameras (and flip back 6 s
+//      after it left). The SUB feed stays off-limits: its fragments are cut
+//      without clean IDR boundaries — PLAN §17, the 2026-12-13 starved-decoder
+//      lesson. muted comes from the caller: grid tiles true, detail false.
 //    - KEEP-SCREEN-ON (the MainActivity FLAG_KEEP_SCREEN_ON lesson): the
 //      2026-12-13 stall debugging kept losing the phone to the 10-minute
 //      screen timeout — screencaps came back as lock screens / black

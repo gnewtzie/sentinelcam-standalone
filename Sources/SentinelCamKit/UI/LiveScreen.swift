@@ -31,11 +31,17 @@ import AVFoundation
 //    the tile survived recomposition, so status must survive cell reuse
 //    and grid reloads too.
 //
-// res=1080 NOTE (LiveScreen.kt comment, carried into the factory): grid
-// tiles use the main-channel transcode. The sub-stream LOOKS cheap (zero-
-// encode copy) but its fragments are cut without clean IDR boundaries —
-// "Error constructing the frame RPS" — and the hardware HEVC decoder
-// starves after ~11 frames (2026-12-13). PLAN §17 tracks the server fix.
+// res=360 NOTE (was 1080, carried from LiveScreen.kt until 2026-12-23): grid
+// tiles ask for the hub's SMALL main-channel rung (LiveResAsk.grid).
+//  - The hub builds ONE tap per camera for the largest ask among that camera's
+//    viewers, and every change re-inits the tap for every viewer on it. Seven
+//    tiles pinned at 1080 meant the web grid re-joined seven times every time
+//    this screen came up — and seven more times when it went away.
+//  - v13 measured the 1080 ask at ~3x the battery drain of 360.
+// The sub-stream is still NOT the answer: its fragments are cut without clean
+// IDR boundaries — "Error constructing the frame RPS" — and the hardware HEVC
+// decoder starves after ~11 frames (2026-12-13, PLAN §17). 360 here is the
+// main-channel transcode, not the sub feed.
 
 public final class LiveScreenViewController: UIViewController {
 
@@ -294,8 +300,10 @@ public final class LiveScreenViewController: UIViewController {
                 detachPlayerIfAttached(for: cam.id)
             }
             let factory = engineFactory
+            // muted: true (7 overlapping audio decoders = chaos), res: the
+            // small rung — see the res=360 NOTE above.
             let engine: LiveStreamEngine = factory.map {
-                $0(serverUrl, cam.id, token, true)
+                $0(serverUrl, cam.id, token, true, LiveResAsk.grid)
             } ?? UnavailableLiveStreamEngine()
             engine.listener = self
             cameraByEngineID[ObjectIdentifier(engine)] = cam.id

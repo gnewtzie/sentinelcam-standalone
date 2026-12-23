@@ -35,7 +35,9 @@ public final class SentinelCamApp: UIViewController {
 
     /// The streams team's engine factory, injected by the host app. Grid
     /// tiles and the detail screen receive it and build one engine per
-    /// camera; `muted` is passed true (tiles) / false (detail).
+    /// camera; `muted` is passed true (tiles) / false (detail), and so is the
+    /// resolution ask: LiveResAsk.grid (360) for tiles, LiveResAsk.detail
+    /// (1080) for the maximized screen.
     public var streamEngineFactory: LiveStreamEngineFactory?
 
     /// ConnectScreen notice ("Session expired — sign in again."); error-

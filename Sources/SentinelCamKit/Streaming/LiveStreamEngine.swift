@@ -134,14 +134,41 @@ public enum LiveStreamFeeder: Sendable {
 
 /// THE INJECTION SEAM (uikit side): a closure that builds one engine.
 /// Parameters: normalized server URL, camera id, bearer token, muted flag
-/// (addendum 3). `res` is NOT a parameter — both screens pin res=1080
-/// (main-channel transcode) per PLAN §17: the sub-feed's fragments are cut
-/// without clean IDR boundaries and the hardware HEVC decoder starves on
-/// them ("Error constructing the frame RPS", 2026-12-13). The host wires
-/// this closure to the streams team's factory, e.g.
-/// `LiveStreamFactory.make(serverUrl:cameraId:token:res: "1080", muted:feeder:)`.
+/// (addendum 3), and the resolution the CALLING SURFACE asks the hub for —
+/// `LiveResAsk.grid` or `LiveResAsk.detail`.
+///
+/// WHY THE SURFACE NAMES ITS OWN ASK (2026-12-23): a camera is served from
+/// ONE shared tap built for the LARGEST ask among that camera's viewers
+/// (`LiveHub::recompute_locked`: "Among transcode requests the LARGEST height
+/// wins"), and every time that ask changes the hub bumps the tap epoch and
+/// re-sends a fresh init segment — which makes EVERY other viewer on that
+/// camera tear down its SourceBuffer and re-join (~2 s of blank tile each).
+/// With both screens pinned 1080, an iPad simply opening its grid flipped all
+/// seven cameras at once, and flipped them all back ~6 s after it left (the
+/// web grid's own res=360 becoming the largest ask again past
+/// `kProfileDwellMs`) — fourteen forced re-joins for the browser grid per
+/// iPad visit. So grid tiles ask 360 and only the maximized detail screen asks
+/// 1080.
+///
+/// The blanket 1080 was never about tile sharpness: it was the workaround for
+/// the SUB FEED, whose fragments are cut without clean IDR boundaries and
+/// starve the hardware HEVC decoder ("Error constructing the frame RPS",
+/// 2026-12-13, PLAN §17). `res=360` is NOT the sub feed — it is the same
+/// main-channel transcode ladder the web grid already plays without trouble.
 public typealias LiveStreamEngineFactory =
-    (_ serverUrl: String, _ cameraId: String, _ token: String, _ muted: Bool) -> LiveStreamEngine
+    (_ serverUrl: String, _ cameraId: String, _ token: String, _ muted: Bool,
+     _ res: String) -> LiveStreamEngine
+
+/// What each live surface asks the hub for. Both rungs are MAIN-CHANNEL
+/// transcodes (the sub feed stays unusable on iOS — see above); the hub snaps
+/// 360 to its 480x360 h264 rung.
+public enum LiveResAsk {
+    /// Grid tiles. The small rung, so a tablet browsing its grid does not drag
+    /// every camera's shared tap — and every other viewer's timeline — to 1080.
+    public static let grid = "360"
+    /// The maximized detail screen: the one surface you actually watch.
+    public static let detail = "1080"
+}
 
 /// Last-resort engine used only when the host forgot to inject a factory
 /// (screenshot runs, UI previews): a bare silent AVPlayer and no-op

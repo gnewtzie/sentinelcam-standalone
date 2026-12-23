@@ -177,7 +177,9 @@ public final class CameraDetailScreenViewController: UIViewController {
         }
         let factory = engineFactory
         let e: LiveStreamEngine = factory.map {
-            $0(serverUrl, cameraId, token, false)   // muted: false — watch screen
+            // muted: false — watch screen; res: the detail rung, so the ONE
+            // camera you maximized is the ONE camera that flips to 1080.
+            $0(serverUrl, cameraId, token, false, LiveResAsk.detail)
         } ?? UnavailableLiveStreamEngine()
         e.listener = listenerDelegate
         engine = e

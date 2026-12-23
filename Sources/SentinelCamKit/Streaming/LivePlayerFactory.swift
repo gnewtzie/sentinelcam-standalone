@@ -7,7 +7,7 @@ import Foundation
 // §3): one entry point the host wires into
 // `SentinelCamApp.streamEngineFactory`:
 //
-//   LiveStreamFactory.make(serverUrl:cameraId:token:res: "1080",
+//   LiveStreamFactory.make(serverUrl:cameraId:token:res: <surface ask>,
 //                          muted: muted, feeder: .resourceLoader)
 //
 // Builds the live-tuned AVPlayer (the LivePlayer.kt counterpart — both
@@ -49,11 +49,14 @@ import Foundation
 
 public enum LiveStreamFactory {
 
-    /// Build one live stream for one camera. `res` is NOT a closure
-    /// parameter of `LiveStreamEngineFactory` — both screens pin
-    /// "1080" here at the wiring site (PLAN §17: the sub-feed's
-    /// fragments are cut without clean IDR boundaries and hardware
-    /// decoders starve on them).
+    /// Build one live stream for one camera. `res` is the ask of the SURFACE
+    /// that called: `LiveResAsk.grid` ("360") for grid tiles, `LiveResAsk.detail`
+    /// ("1080") for the maximized screen — the hub serves a camera from one
+    /// shared tap sized for the largest ask, so a grid pinned at 1080 re-inits
+    /// the tap for every other viewer on every camera it displays. It defaults
+    /// to 1080 for direct callers; do NOT use the sub feed on iOS — its
+    /// fragments are cut without clean IDR boundaries and hardware decoders
+    /// starve on them (PLAN §17).
     public static func make(serverUrl: String, cameraId: String, token: String,
                             res: String = "1080", muted: Bool = true,
                             feeder: LiveStreamFeeder = .resourceLoader) -> LiveStreamEngine {
