@@ -133,6 +133,20 @@ final class LiveStreamImpl: LiveStreamEngine {
     /// Diagnostic KVO on the current AVPlayerItem's status (main thread).
     private var statusObserver: NSKeyValueObservation?
 
+    /// v40 (2026-12-23, `.setup/out/syslog-v39cold.log`): per-item
+    /// diagnostics heartbeat, main thread. Until v40 the ONLY thing said
+    /// about an item was its `status`, and the only timeline line
+    /// (`latency`/`pos` telemetry) is gated on a loaded time range. A cold
+    /// start that leaves 7 items at `status=0` with nothing buffered for
+    /// four minutes therefore produced ZERO evidence about the items while
+    /// the loader happily served 11 MB per camera. The heartbeat prints what
+    /// AVFoundation itself thinks the item is doing, next to the loader's
+    /// own accounting, so one capture is enough to tell "reader never
+    /// produced samples" from "samples produced, player refused to start".
+    private var itemDiagTimer: DispatchSourceTimer?
+    private var itemDiagTokens: [NSObjectProtocol] = []
+    private var itemDiagTicks = 0
+
     /// v34 (2026-12-22): item-failure recovery bookkeeping. `itemFailures`
     /// counts consecutive AVPlayerItem failures since the last readyToPlay;
     /// `failureRecoveryScheduled` keeps one recovery in flight per item
@@ -408,6 +422,116 @@ final class LiveStreamImpl: LiveStreamEngine {
         }
         player.replaceCurrentItem(with: item)    // RE-PREPARE vs fresh init
         player.play()
+        attachItemDiagnostics(item)
+    }
+
+    // MARK: Item diagnostics (v40, main thread)
+
+    /// Observe the item AVFoundation is actually loading, for as long as it
+    /// is the player's current item. Deliberately cheap and self-terminating:
+    /// a 2 s heartbeat that goes quiet the moment the item has a loaded time
+    /// range (telemetry takes the story from there), a hard stop after 2 min
+    /// per item, an immediate stop when the item is replaced under us, plus
+    /// the three terminal notifications (played-to-end / stalled /
+    /// failed-to-play-to-end) that never reached syslog before.
+    ///
+    /// What the fields buy: `tcs` (timeControlStatus) separates "player
+    /// paused" from "player waiting for media" from "player playing";
+    /// `ranges`/`bufEnd` say whether the reader ever produced a timeline;
+    /// `lkup`/`empty`/`full` say what the buffer states are; `pres` says
+    /// whether a presentation exists at all. Together they decide between the
+    /// two theories left for a black tile: the reader never produced samples,
+    /// or it did and the player refused to start.
+    private func attachItemDiagnostics(_ item: AVPlayerItem) {
+        stopItemDiagnostics()
+        let nc = NotificationCenter.default
+        itemDiagTokens.append(nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
+                                            object: item, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            SCLog.live.info("\(self.cameraId, privacy: .public) item NOTIFY did-play-to-end \(self.itemDiagLine(item), privacy: .public)")
+        })
+        itemDiagTokens.append(nc.addObserver(forName: .AVPlayerItemPlaybackStalled,
+                                            object: item, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            SCLog.live.info("\(self.cameraId, privacy: .public) item NOTIFY playback-stalled \(self.itemDiagLine(item), privacy: .public)")
+        })
+        itemDiagTokens.append(nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
+                                            object: item, queue: .main) { [weak self] note in
+            guard let self else { return }
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            SCLog.live.info("\(self.cameraId, privacy: .public) item NOTIFY failed-to-play-to-end err=\(err?.domain ?? "nil", privacy: .public)/\(err?.code ?? 0) \(self.itemDiagLine(item), privacy: .public)")
+        })
+
+        itemDiagTicks = 0
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self, weak item] in
+            guard let self, let item else { return }
+            self.itemDiagTick(item)
+        }
+        itemDiagTimer = timer
+        timer.resume()
+    }
+
+    private func stopItemDiagnostics() {
+        itemDiagTimer?.cancel()
+        itemDiagTimer = nil
+        for token in itemDiagTokens { NotificationCenter.default.removeObserver(token) }
+        itemDiagTokens.removeAll()
+    }
+
+    /// One heartbeat tick for the item that is (or was) the player's current
+    /// item. Prints the opening trajectory, then only while the item still
+    /// has nothing buffered, and never past 2 min per item — a permanently
+    /// dead item must not fill syslog forever, and 7 tiles every 2 s is
+    /// already about as much as one build should spend on one question.
+    private func itemDiagTick(_ item: AVPlayerItem) {
+        guard player.currentItem === item else { stopItemDiagnostics(); return }
+        itemDiagTicks += 1
+        let hasMedia = bufferedEnd(of: player) != nil
+        if itemDiagTicks > 3 && hasMedia { return }
+        let last = itemDiagTicks >= 60
+        SCLog.live.info("\(self.cameraId, privacy: .public) item diag#\(self.itemDiagTicks) \(self.itemDiagLine(item), privacy: .public)")
+        if !hasMedia {
+            // Nothing buffered while the wire keeps delivering: the only
+            // thing that explains it is which request the reader is sitting
+            // on and how much of it the loader has answered.
+            let tick = itemDiagTicks
+            loader.sampleDiagnostics { [weak self] d in
+                guard let self else { return }
+                let pend = d.hasPending
+                    ? "\(d.pendingDelivered)/\(d.pendingLength)\(d.pendingIsProbe ? " probe" : "")"
+                    : "none"
+                SCLog.live.info("\(self.cameraId, privacy: .public) loader diag#\(tick) pend=\(pend, privacy: .public) cursor=\(d.servedBytes) serves=\(d.serves) renewals=\(d.renewals) gen=\(d.generation)")
+            }
+        }
+        if last { stopItemDiagnostics() }
+    }
+
+    /// AVFoundation's own account of the item, as one plain String. It is
+    /// built as a String (not inline in the log literal) so the same line can
+    /// serve the heartbeat and all three terminal notifications; every field
+    /// is then logged `privacy: .public` by the caller, because `os_log` marks
+    /// interpolated Swift strings private by default and a `<private>` field
+    /// is a field that was never logged (v34 lesson).
+    private func itemDiagLine(_ item: AVPlayerItem) -> String {
+        let err = item.error as NSError?
+        let errDesc = err.map { "\($0.domain)/\($0.code)" } ?? "nil"
+        let ranges = (item.loadedTimeRanges as? [NSValue])?.count ?? 0
+        let bufDesc = bufferedEnd(of: player).map { String(format: "%.2fs", $0) } ?? "nil"
+        var posDesc = "nil"
+        if player.currentItem === item {
+            let p = CMTimeGetSeconds(player.currentTime())
+            if !p.isNaN, p >= 0 { posDesc = String(format: "%.2fs", p) }
+        }
+        let dur = CMTimeGetSeconds(item.duration)
+        let durDesc = dur.isNaN ? "nan" : String(format: "%.2fs", dur)
+        let ps = item.presentationSize
+        return "tcs=\(player.timeControlStatus.rawValue) rate=\(String(format: "%.2f", player.rate)) "
+            + "st=\(item.status.rawValue) err=\(errDesc) pos=\(posDesc) bufEnd=\(bufDesc) "
+            + "ranges=\(ranges) lkup=\(item.isPlaybackLikelyToKeepUp ? 1 : 0) "
+            + "empty=\(item.isPlaybackBufferEmpty ? 1 : 0) full=\(item.isPlaybackBufferFull ? 1 : 0) "
+            + "dur=\(durDesc) pres=\(Int(ps.width))x\(Int(ps.height)) backlogKB=\(buffer.available() / 1024)"
     }
 
     /// v34 (2026-12-22): a failed AVPlayerItem is TERMINAL — it renders
@@ -853,6 +977,10 @@ final class LiveStreamImpl: LiveStreamEngine {
     private func stopTimersLocked() {
         watchdogTimer?.cancel(); watchdogTimer = nil
         pingTimer?.cancel(); pingTimer = nil
+        // v40: the item heartbeat lives on main and belongs to the socket's
+        // life, not the player's — a disconnected engine must not keep
+        // printing diagnostics for an item nobody is watching any more.
+        DispatchQueue.main.async { [weak self] in self?.stopItemDiagnostics() }
     }
 
     private func watchdogTick() {

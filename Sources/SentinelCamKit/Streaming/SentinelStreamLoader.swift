@@ -81,6 +81,19 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// Monotonic count of respond() calls — only used to throttle
     /// diagnostic logging (first 30, then every 200th).
     private var serveCount = 0
+    /// v40: how many `AVAssetResourceRenewalRequest`s this loader has
+    /// answered. Before v40 this was structurally always zero while every
+    /// content-info answer promised a renewal in 5 s — see
+    /// `resourceLoader(_:shouldWaitForRenewalOfRequestedResource:)`.
+    private var renewalCount = 0
+    /// v40: absolute host time of the last content-information answer, so a
+    /// renewal line can show how long the promise actually held.
+    private var lastInfoFilledMs = 0
+
+    /// Monotonic host clock (ms) — same basis as LiveStreamImpl's timers.
+    private static func nowMs() -> Int {
+        Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
     /// v25: requests at or below this size are treated as probe reads
     /// (the observed format sniff is len=2) and served WITHOUT
     /// consuming the buffer cursor (peek), so the follow-up
@@ -157,6 +170,80 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             guard let p = self.pending,
                   p.request === loadingRequest else { return }
             self.pending = nil
+        }
+    }
+
+    /// v40 (2026-12-23, `.setup/out/syslog-v39cold.log`): honor the renewal
+    /// contract this class has been BREAKING since v30.
+    ///
+    /// Every content-information answer sets `renewalDate = now + 5s`.
+    /// Apple's wording for that property is a promise, not a hint: at the
+    /// renewal date AVFoundation issues an `AVAssetResourceRenewalRequest`
+    /// through THIS method, and "This value must be set sufficiently early
+    /// enough to allow an AVAssetResourceRenewalRequest ... to finish before
+    /// the actual expiry time, otherwise media playback may fail."
+    ///
+    /// Until v40 the delegate did not implement the method at all, so the
+    /// promise expired ~5 s after every content-info answer and nothing ever
+    /// refreshed it. That matches the cold-start log exactly: `loader
+    /// content-info filled` appears ONCE per attempt for all 7 cameras (never
+    /// a second content-info, never a renewal), the items serve 11+ MB of
+    /// fragments, publish no loaded time range for 4 minutes, then die with
+    /// `AVFoundationErrorDomain/-11800` (2x) and `/-11819` (5x). And the one
+    /// tile that ever opened in the v39a session stopped at 4.1 s of media —
+    /// just inside the 5 s expiry window.
+    ///
+    /// Answering it is the same conversation as the initial content-info
+    /// probe: re-fill the content information (which re-arms the next renewal
+    /// window) and finish the request once. A renewal that carries a
+    /// dataRequest is a real read and goes through the normal path.
+    public func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForRenewalOfRequestedResource renewalRequest: AVAssetResourceRenewalRequest
+    ) -> Bool {
+        loaderQueue.async { [weak self] in
+            guard let self else {
+                renewalRequest.finishLoading()
+                return
+            }
+            self.renewalCount += 1
+            let sinceMs = self.lastInfoFilledMs == 0 ? -1 : Self.nowMs() - self.lastInfoFilledMs
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader renewal #\(self.renewalCount) (+\(sinceMs, privacy: .public)ms since content-info, cursor=\(self.servedBytes, privacy: .public) buffered=\(self.buffer.available(), privacy: .public) hadSlot=\(self.pending != nil, privacy: .public) hasDataReq=\(renewalRequest.dataRequest != nil, privacy: .public))")
+            self.handle(renewalRequest)
+        }
+        return true
+    }
+
+    // MARK: Diagnostics (v40)
+
+    /// Snapshot of the loader's on-queue state, for the engine's item
+    /// heartbeat. Everything the live pipeline needs to explain a black tile
+    /// — cursor, held slot, how much of the held request was answered, how
+    /// many serves/renewals happened — lives behind the loader queue, so the
+    /// read is dispatched there rather than peeked from main (rule 6).
+    public struct Diagnostics {
+        public let servedBytes: Int
+        public let hasPending: Bool
+        public let pendingLength: Int
+        public let pendingDelivered: Int
+        public let pendingIsProbe: Bool
+        public let serves: Int
+        public let renewals: Int
+        public let generation: Int
+    }
+
+    public func sampleDiagnostics(_ completion: @escaping (Diagnostics) -> Void) {
+        loaderQueue.async { [weak self] in
+            guard let self else { return }
+            let p = self.pending
+            completion(Diagnostics(servedBytes: self.servedBytes,
+                                   hasPending: p != nil,
+                                   pendingLength: p?.length ?? 0,
+                                   pendingDelivered: p?.delivered ?? 0,
+                                   pendingIsProbe: p?.probe ?? false,
+                                   serves: self.serveCount,
+                                   renewals: self.renewalCount,
+                                   generation: self.generation))
         }
     }
 
@@ -239,7 +326,8 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             // recipe that lets the parser keep following a growing stream.
             info.isEntireLengthAvailableOnDemand = false
             info.isByteRangeAccessSupported = false
-            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(info.contentLength, privacy: .public) frontier=\(frontier, privacy: .public) renewal=+5s, range=NO, entireLenOnDemand=NO)")
+            self.lastInfoFilledMs = Self.nowMs()
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(info.contentLength, privacy: .public) frontier=\(frontier, privacy: .public) renewal=+5s, range=NO, entireLenOnDemand=NO, serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
         }
 
         guard let dataRequest = loadingRequest.dataRequest else {
