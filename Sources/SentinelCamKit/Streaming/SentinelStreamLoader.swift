@@ -183,8 +183,28 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
             let frontier = self.servedBytes + buffer.available()
             info.contentLength = frontier > 0 ? Int64(frontier) : Int64(Int32.max)
             info.renewalDate = Date().addingTimeInterval(5)
-            info.isByteRangeAccessSupported = true
-            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(info.contentLength, privacy: .public) frontier=\(frontier, privacy: .public) renewal=+5s, range=YES)")
+            // v37 (2026-12-23, iPad black-tile capture `tools/ios_evidence/_raw2.log`):
+            // publishing the acquired frontier as the length while also claiming
+            // byte-range access let the FormatReader treat the live tap as a
+            // COMPLETE file of exactly that size. It asked for one bounded run of
+            // the whole frontier (`data req off=0 len=33027632 toEnd=false`), we
+            // served every byte and finished, and on EOF it rewound and re-asked
+            // for offset 0 (`loader re-read @0 (cursor 33027632)`) — rule 3, there
+            // is nothing behind the cursor. That request stayed unanswered until
+            // CoreMedia timed it out (`item status=2 errdom=NSURLErrorDomain/-1001`),
+            // the re-prepare came back `AVFoundationErrorDomain/-11829 Cannot
+            // Open`, and the tile sat at `pos=0.1s buffered=0.1s rate=0.00` with a
+            // 33 MB WS backlog — the black tile the user sees. After a re-prepare
+            // the same shape repeated at the smaller frontier (2.1 MB), i.e. every
+            // retry died the same way. A live tap is not a rewindable document, so
+            // stop saying it is: `isEntireLengthAvailableOnDemand = false` (iOS
+            // 16+) says the bytes are not all immediately available, and dropping
+            // range support removes the rewind that range support licensed. The
+            // frontier length + renewalDate stay, because that is the progressive
+            // recipe that lets the parser keep following a growing stream.
+            info.isEntireLengthAvailableOnDemand = false
+            info.isByteRangeAccessSupported = false
+            SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(info.contentLength, privacy: .public) frontier=\(frontier, privacy: .public) renewal=+5s, range=NO, entireLenOnDemand=NO)")
         }
 
         guard let dataRequest = loadingRequest.dataRequest else {
