@@ -86,6 +86,12 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
     /// consuming the buffer cursor (peek), so the follow-up
     /// full-range read at offset 0 still matches the cursor.
     private static let sniffMaxBytes = 64
+    /// v39 (2026-12-23): the length a LIVE tap reports - "unknown", not "what
+    /// happens to be buffered". Reporting the buffered frontier is what made
+    /// AVFoundation read the frontier as a complete file, take EOF, and fail
+    /// the item with `AVFoundationErrorDomain/-11829 Cannot Open`; see the
+    /// content-information branch of handle() for the full v38 evidence.
+    private static let liveContentLength = Int64(Int32.max)
     /// v28 backstop: a data request THIS far ahead of the read cursor is
     /// not a sequential read — it is AVFoundation's epoch-media-time →
     /// byte-offset seek degenerating to the identity map (observed
@@ -169,19 +175,48 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         // (AVFileType.mp4.rawValue = "public.mpeg-4"), not a MIME string.
         if let info = loadingRequest.contentInformationRequest {
             info.contentType = AVFileType.mp4.rawValue
-            // v30 (2026-12-21, RESEARCH-2026-12-20 rank #2): report the
-            // length of the ACQUIRED portion, not Int32.max. Claiming a
-            // 2 GB asset for a live stream with mvhd duration=0 gave the
-            // FormatReader a bogus window to anchor its media-time→byte
-            // mapping against (the v28 absurd-seek shape survived tfdt
-            // normalization on some runs). The published recipe for
-            // endless progressive assets (SO 45786283): acquired length
-            // + a renewalDate so AVPlayer re-queries content info every
-            // ~4–6 s and picks up the growing frontier. Frontier 0 (WS
-            // not yet connected) falls back to Int32.max so the sniff
-            // never sees an "empty" asset.
+            // v30 (2026-12-21, RESEARCH-2026-12-20 rank #2) reported the length
+            // of the ACQUIRED portion instead of Int32.max, on the theory that a
+            // 2 GB window gave the FormatReader a bogus media-time→byte mapping
+            // to anchor against. v39 reverted that - see the v39 note below: the
+            // frontier length turned the live tap into a finite document and
+            // blacked tiles at random. What v30 kept and v39 keeps is the
+            // renewalDate, so AVPlayer re-queries content info every ~4-6 s.
+            // v39 (2026-12-23, `.setup/out/syslog-v38blank.log`): back to the
+            // unknown-length sentinel, and the on-device log says why. With
+            // v30's frontier length, whether a tile played was decided by a
+            // RACE between AVFoundation's content-info probe and the first WS
+            // bytes.
+            //
+            //   probe first (frontier 0, so the sentinel): `data req off=0
+            //   len=2147483647` held open, fed forever, tile plays;
+            //   bytes first (frontier > 0, so a finite length): AVFoundation
+            //   treats the live tap as a COMPLETE file of exactly that size,
+            //   asks for one bounded run of the whole frontier
+            //   (`data req off=0 len=106314`), we serve every byte and
+            //   finishLoading() - an EOF the live tap never actually reaches -
+            //   and on EOF it cannot open the presentation:
+            //   `item status=2 err=Cannot Open
+            //   AVFoundationErrorDomain/-11829` (underlying -12848).
+            //
+            // Seven grid tiles start simultaneously, so several lose that race
+            // on every app load, and they re-enter the same state on every
+            // retry (the v38 log repeats it at 106314, 198861 and 179183 bytes
+            // for `driveway`/`shopcam` while their sockets keep delivering
+            // frames) - the tile stays black until something else resets the
+            // buffer. A second viewer forcing the hub to re-send an init
+            // segment does exactly that, which is why "I clicked the camera on
+            // the web page and it started working on the iPad" was reproducible
+            // per camera.
+            //
+            // v37's `isEntireLengthAvailableOnDemand = false` + no byte ranges
+            // stay, and they are what make the sentinel safe again: v30's
+            // stated worry (a 2 GB window for the epoch-media-time -> byte-offset
+            // seek) needs range access to act on, v37 removed it, and
+            // LiveStreamImpl.normalizeTfdt removes the seek itself. One variable
+            // changed on purpose: only the reported length.
             let frontier = self.servedBytes + buffer.available()
-            info.contentLength = frontier > 0 ? Int64(frontier) : Int64(Int32.max)
+            info.contentLength = Self.liveContentLength
             info.renewalDate = Date().addingTimeInterval(5)
             // v37 (2026-12-23, iPad black-tile capture `tools/ios_evidence/_raw2.log`):
             // publishing the acquired frontier as the length while also claiming
