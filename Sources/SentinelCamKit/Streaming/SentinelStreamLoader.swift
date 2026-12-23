@@ -502,7 +502,7 @@ public final class SentinelStreamLoader: NSObject, AVAssetResourceLoaderDelegate
         // had actually settled on. v41's read-back settled the open question —
         // `isEntireLengthAvailableOnDemand` is false on every answer, in v33
         // (picture) exactly as in v41 (black), so it is not the differentiator.
-        SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(published, privacy: .public) frontier=\(frontier, privacy: .public) cap=\(Self.liveLengthCapBytes, privacy: .public) renewal=+5s, range=\(info.isByteRangeAccessSupported, privacy: .public) lenOnDemand=\(info.isEntireLengthAvailableOnDemand, privacy: .public), serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
+        SCLog.live.info("\(self.cameraId, privacy: .public) loader content-info filled (UTI public.mpeg-4, len=\(published, privacy: .public) frontier=\(frontier, privacy: .public) cap=\(Self.liveLengthCapBytes, privacy: .public) renewal=+5s, range=\(info.isByteRangeAccessSupported, privacy: .public) lenOnDemand=\(info.isEntireLengthAvailableOnDemand, privacy: .public) heldInfo=\(self.pendingInfo != nil, privacy: .public), serves=\(self.serveCount, privacy: .public) renewals=\(self.renewalCount, privacy: .public))")
     }
 
     /// v42: is this request the one AVFoundation always leads with — content
