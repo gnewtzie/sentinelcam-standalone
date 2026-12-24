@@ -867,3 +867,25 @@ public final class PersistentLink: @unchecked Sendable {
         return nil
     }
 }
+
+// MARK: - URL Conversion Helpers
+
+extension ApiClient {
+    /// Convert HTTP/HTTPS base URL to WebSocket URL (ws/wss).
+    /// "http://192.168.1.65:8129" → "ws://192.168.1.65:8129"
+    /// "https://..." → "wss://..."
+    /// Already-ws/wss URLs pass through unchanged.
+    static func toWebSocketUrl(_ url: String) -> String {
+        if url.hasPrefix("wss://") || url.hasPrefix("ws://") {
+            return url
+        }
+        if url.hasPrefix("https://") {
+            return "wss://" + url.dropFirst("https://".count)
+        }
+        if url.hasPrefix("http://") {
+            return "ws://" + url.dropFirst("http://".count)
+        }
+        // Fallback: assume http and convert
+        return "ws://" + url
+    }
+}
